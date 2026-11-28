@@ -1,20 +1,27 @@
+import FetalCineTools from '../components/FetalCineTools'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Check, Download, ImagePlus, Play, Redo2, RotateCcw, Save, Trash2, Undo2, Upload } from 'lucide-react'
 import { Field, FieldGrid, Section, Tabs, Workspace } from '../components/WorkspaceUI'
 import SearchableSelect from '../components/SearchableSelect'
+import FetalScientificAnalysis from '../components/FetalScientificAnalysis'
+import { mediaForContext } from '../api/mediaAssets'
 import { patientService } from '../api/patientService'
 import { workspaceService } from '../api/workspaceService'
 
-const tabs = ['Images', 'Videos', 'Compare', 'Rule of Three', 'Patient data', 'Spooler', 'Configuration', 'Organ editor']
+const tabs = ['Images', 'Videos', 'Compare', 'Rule of Three', 'Patient data', 'Spooler', 'Configuration', 'Organ editor', 'AI Scientific Analysis']
 
 export default function ImagesViewer() {
   const [activeTab, setActiveTab] = useState('Images')
   const [assets, setAssets] = useState([])
+  const [uploadError, setUploadError] = useState('')
   const [selected, setSelected] = useState([])
   const [patients, setPatients] = useState([])
   const [patientId, setPatientId] = useState('')
   const [visits, setVisits] = useState([])
   const [visitId, setVisitId] = useState('')
+  const [importScope, setImportScope] = useState(null)
+  const fetalVisit = visits.some((visit) => String(visit.id) === String(visitId)
+    && (visit.scan_type || visit.visit_type || '').toLowerCase() === 'fetal echo')
   const [templates, setTemplates] = useState([])
   const [config, setConfig] = useState({ source: '', aeTitle: '', host: '', port: '', rows: '', columns: '', autoImport: false, aspectRatio:'', imageTitle:'', storageAeTitle:'', storageHost:'', storagePort:'', anonymous:false })
 
@@ -28,31 +35,68 @@ export default function ImagesViewer() {
   useEffect(() => {
     Promise.all([patientService.getPatients(), workspaceService.list('media-records'), workspaceService.getSettings(), workspaceService.getTemplates()]).then(([p,m,s,t]) => {
       setPatients(p.data || [])
-      setAssets((m.data || []).map((asset) => ({...asset, url:asset.url || asset.data_url || ''})))
+      const loaded = (m.data || []).filter((asset) => asset && asset.id != null).map((asset) => workspaceService.normalizeMedia(asset))
+      setAssets((current) => [...loaded.filter((asset) => !current.some((item) => item.id === asset.id)), ...current])
       setConfig((current) => ({...current,...(s.data?.imageConfig || {})}))
       setTemplates(t.data || [])
     }).catch(()=>{})
   }, [])
 
-  useEffect(() => { if(patientId) patientService.getVisits(patientId).then((result)=>setVisits(result.data||[])); else {setVisits([]);setVisitId('')} }, [patientId])
+  useEffect(() => {
+    let active = true
+    if (patientId) patientService.getVisits(patientId).then((result) => { if (active) setVisits(result.data || []) }).catch(() => { if (active) setVisits([]) })
+    else { setVisits([]); setVisitId('') }
+    return () => { active = false }
+  }, [patientId])
+
+  const openImageVisit = async (asset) => {
+    const result = await patientService.getVisits(asset.patient_id)
+    const visit = (result.data || []).find((item) => String(item.id) === String(asset.visit_id))
+    if (!visit || (visit.scan_type || visit.visit_type || '').toLowerCase() !== 'fetal echo') throw new Error('The image is not linked to a Fetal Echo visit.')
+    setPatientId(asset.patient_id)
+    setVisits(result.data || [])
+    setVisitId(String(asset.visit_id))
+    setSelected([asset.id])
+  }
 
   const addFiles = async (event) => {
     const files = [...event.target.files]
+    setUploadError('')
     for (const file of files) {
       const upload = new FormData()
       upload.append('file', file); upload.append('patient_id', patientId); upload.append('visit_id', visitId); upload.append('anonymous', String(config.anonymous)); upload.append('ae_title', config.storageAeTitle||config.aeTitle||''); upload.append('ip_address', config.storageHost||config.host||'')
-      try { const result=await workspaceService.uploadMedia(upload);setAssets((current)=>[...current,result.data]) }
-      catch { setAssets((current)=>[...current,{patient_id:patientId,visit_id:visitId,name:file.name,type:file.type||'application/dicom',size:file.size,status:'Local only',id:`local-${Date.now()}`,url:URL.createObjectURL(file)}]) }
+      try {
+        const result = await workspaceService.uploadMedia(upload)
+        const asset = workspaceService.normalizeMedia(result.data, file)
+        setAssets((current) => [...current.filter((item) => item.id !== asset.id), asset])
+        if (fetalVisit && importScope?.visit === visitId && importScope.token && importScope.pregnancy && importScope.fetus) {
+          const { pregnancy, fetus, token } = importScope
+          try {
+            await workspaceService.assignFetalIdentity(asset.id, { pregnancy, fetus, reason: 'Assigned during import' }, token)
+          } catch (failure) {
+            setUploadError(`${file.name} was saved. Fetus assignment failed: ${failure.response?.data?.detail || 'Check the identifiers and review credential.'}`)
+          }
+        }
+        if (fetalVisit && asset.type.startsWith('video/')) setActiveTab('Videos')
+        if (fetalVisit && (asset.type.startsWith('image/') || asset.isDicom)) {
+          setSelected([asset.id])
+          setActiveTab('AI Scientific Analysis')
+          workspaceService.analyseFetalImage(asset.id).catch(() => setUploadError(`${file.name} was uploaded, but research analysis failed. Open AI Scientific Analysis to retry.`))
+        }
+      } catch (error) { setUploadError(`Could not save ${file.name}: ${error.response?.data?.detail || error.message || 'Check the server and try again.'}`) }
     }
+    event.target.value = ''
   }
-  const images = useMemo(() => assets.filter((asset) => asset.type.startsWith('image/')), [assets])
-  const videos = useMemo(() => assets.filter((asset) => asset.type.startsWith('video/')), [assets])
+  const visibleAssets = useMemo(() => mediaForContext(assets, patientId, visitId), [assets, patientId, visitId])
+  const images = useMemo(() => visibleAssets.filter((asset) => (asset.type || '').startsWith('image/') || asset.isDicom), [visibleAssets])
+  const videos = useMemo(() => visibleAssets.filter((asset) => (asset.type || '').startsWith('video/')), [visibleAssets])
   const toggle = (id) => setSelected(selected.includes(id) ? selected.filter((item) => item !== id) : [...selected, id].slice(-2))
 
   const uploader = <label className="primary-button cursor-pointer"><Upload className="h-4 w-4" />Import files<input className="hidden" type="file" accept="image/*,video/*,.dcm" multiple onChange={addFiles} /></label>
 
   return (
     <Workspace title="Images & DICOM" description="Import, review, compare, annotate, archive and route patient-linked clinical media." actions={uploader}>
+      {uploadError && <p role="alert" className="mb-3 text-sm text-red-700">{uploadError}</p>}
       <Section title="Patient and visit" className="mb-4">
         <div className="grid gap-3 md:grid-cols-2">
           <div className="field-label">
@@ -60,28 +104,38 @@ export default function ImagesViewer() {
             <SearchableSelect
               options={patientOptions}
               value={patientId}
-              onChange={(val) => { setPatientId(val); setVisitId('') }}
+              onChange={(val) => { setPatientId(val); setVisitId(''); setSelected([]) }}
               placeholder="Select"
               searchPlaceholder="Search patient ID or name..."
             />
           </div>
           <label className="field-label">
             <span>Visit</span>
-            <select className="field-control" value={visitId} onChange={(e)=>setVisitId(e.target.value)}>
+            <select className="field-control" value={visitId} onChange={(e)=>{setVisitId(e.target.value);setSelected([])}}>
               <option value="">Select</option>
               {visits.map((visit)=><option key={visit.id} value={visit.id}>{visit.visit_date?new Date(visit.visit_date).toLocaleString():visit.id}</option>)}
             </select>
           </label>
         </div>
+        {fetalVisit && <details className="mt-3">
+          <summary className="cursor-pointer text-sm">Assign imports to a fetus</summary>
+          <div className="mt-2 grid gap-2 md:grid-cols-3">
+            {Object.entries({ pregnancy: 'Pregnancy identifier', fetus: 'Fetus identifier', token: 'Review credential' }).map(([key,label]) =>
+              <label className="field-label" key={key}>{label}<input className="field-control" type={key === 'token' ? 'password' : 'text'} autoComplete="off"
+                value={(importScope?.visit === visitId ? importScope[key] : '') || ''} onChange={(event) =>
+                  setImportScope({ ...(importScope?.visit === visitId ? importScope : {}), visit: visitId, [key]: event.target.value })} /></label>)}
+          </div>
+        </details>}
       </Section>
       <Tabs items={tabs} value={activeTab} onChange={setActiveTab} />
-      {activeTab === 'Images' && <MediaGrid assets={images} selected={selected} toggle={toggle} empty="Import an image or DICOM export to begin." />}
-      {activeTab === 'Videos' && <VideoGrid assets={videos} />}
+      {activeTab === 'Images' && <MediaGrid assets={images} selected={selected} toggle={toggle} empty={patientId && visitId ? 'No images for this patient and visit. Import an image while this visit is selected, or select the visit where it was uploaded.' : 'Import an image or DICOM export to begin.'} />}
+      {activeTab === 'Videos' && <VideoGrid assets={videos} fetalVisit={fetalVisit} />}
       {activeTab === 'Compare' && <Compare assets={images.filter((asset) => selected.includes(asset.id))} all={images} toggle={toggle} />}
       {activeTab === 'Rule of Three' && <RuleImageTemplate templates={templates} setTemplates={setTemplates} images={images} />}
       {activeTab === 'Patient data' && <PatientData assets={assets} />}
       {activeTab === 'Spooler' && <Spooler assets={assets} setAssets={setAssets} />}
       {activeTab === 'Configuration' && <Section title="DICOM SCU, storage and image/video view configuration"><FieldGrid fields={[{key:'source',label:'Input source',type:'select',options:['DICOM folder','PACS server','Capture device']},{key:'aeTitle',label:'Local AE title'},{key:'host',label:'Local IP address'},{key:'port',label:'Local port',type:'number'},{key:'storageAeTitle',label:'Storage AE title'},{key:'storageHost',label:'Storage IP address'},{key:'storagePort',label:'Storage port',type:'number'},{key:'rows',label:'Viewer rows',type:'select',options:['1','2','3','4']},{key:'columns',label:'Viewer columns',type:'select',options:['1','2','3','4']},{key:'aspectRatio',label:'Image/video aspect ratio',type:'select',options:['Original','4:3','16:9','1:1']},{key:'imageTitle',label:'Image title name'},{key:'autoImport',label:'Auto import',type:'checkbox'},{key:'anonymous',label:'Anonymous images',type:'checkbox'}]} data={config} setData={setConfig} /><button className="primary-button mt-5" onClick={async()=>{const s=await workspaceService.getSettings();await workspaceService.saveSettings({...s.data,imageConfig:config})}}><Save className="h-4 w-4" />Save configuration</button></Section>}
+      {activeTab === 'AI Scientific Analysis' && <FetalScientificAnalysis assets={assets} patientId={patientId} visitId={visitId} visits={visits} selectedImageId={selected[0]} patients={patients} onOpenImageVisit={openImageVisit} />}
       {activeTab === 'Organ editor' && <OrganEditor image={images.find((asset)=>selected.includes(asset.id))} patientId={patientId} visitId={visitId} onGoToImages={()=>setActiveTab('Images')} onSaved={(asset)=>setAssets((current)=>[...current,asset])} />}
     </Workspace>
   )
@@ -89,14 +143,20 @@ export default function ImagesViewer() {
 
 function MediaGrid({ assets, selected, toggle, empty }) {
   if (!assets.length) return <Empty icon={ImagePlus} text={empty} />
-  return <div><div className="mb-4 rounded-lg border border-primary-200 bg-primary-50 px-4 py-3 text-sm text-primary-800"><strong>Step 1:</strong> Click one image to select it, then open <strong>Organ editor</strong>. The highlighted image is the one that will be edited.</div><div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">{assets.map((asset) => <button key={asset.id} onClick={() => toggle(asset.id)} aria-pressed={selected.includes(asset.id)} className={`overflow-hidden rounded-xl border bg-slate-950 text-left shadow-sm transition ${selected.includes(asset.id) ? 'ring-2 ring-primary-500 ring-offset-2' : 'border-slate-200 hover:border-primary-300'}`}><div className="relative"><img src={asset.url} alt={asset.name} className="aspect-video w-full object-contain" />{selected.includes(asset.id)&&<span className="absolute right-2 top-2 inline-flex items-center gap-1 rounded-full bg-primary-600 px-2 py-1 text-xs font-semibold text-white"><Check className="h-3 w-3"/>Selected</span>}</div><div className="flex items-center justify-between bg-white p-3"><span className="truncate text-sm font-medium text-slate-800">{asset.name}</span><span className="text-xs text-slate-400">{Math.round(asset.size/1024)} KB</span></div></button>)}</div></div>
+  return <div><div className="mb-4 rounded-lg border border-primary-200 bg-primary-50 px-4 py-3 text-sm text-primary-800"><strong>Step 1:</strong> Click one image to select it, then open <strong>Organ editor</strong>. The highlighted image is the one that will be edited.</div><div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">{assets.map((asset) => <button key={asset.id} onClick={() => toggle(asset.id)} aria-pressed={selected.includes(asset.id)} className={`overflow-hidden rounded-xl border bg-slate-950 text-left shadow-sm transition ${selected.includes(asset.id) ? 'ring-2 ring-primary-500 ring-offset-2' : 'border-slate-200 hover:border-primary-300'}`}><div className="relative"><MediaPreview asset={asset} />{selected.includes(asset.id)&&<span className="absolute right-2 top-2 inline-flex items-center gap-1 rounded-full bg-primary-600 px-2 py-1 text-xs font-semibold text-white"><Check className="h-3 w-3"/>Selected</span>}</div><div className="flex items-center justify-between bg-white p-3"><span className="truncate text-sm font-medium text-slate-800">{asset.name}</span><span className="text-xs text-slate-400">{Math.round(asset.size/1024)} KB</span></div></button>)}</div></div>
 }
 
-function VideoGrid({ assets }) {
+function MediaPreview({ asset }) {
+  const [failed, setFailed] = useState(false)
+  if (failed || !asset.url) return <div className="flex aspect-video items-center justify-center p-4 text-center text-sm text-slate-300">{asset.isDicom ? 'DICOM preview unavailable for this file.' : 'Image preview unavailable.'}</div>
+  return <img src={asset.url} alt={asset.name} onError={() => setFailed(true)} className="aspect-video w-full object-contain" />
+}
+
+function VideoGrid({ assets, fetalVisit }) {
   const [search,setSearch]=useState('')
   const shown=assets.filter((asset)=>asset.name.toLowerCase().includes(search.toLowerCase()))
   if (!assets.length) return <Empty icon={Play} text="Import a study video to use the cine viewer." />
-  return <div><label className="field-label mb-4 max-w-lg"><span>Search video title</span><input className="field-control" value={search} onChange={(e)=>setSearch(e.target.value)} placeholder="Press enter or type a title"/></label><div className="grid gap-4 lg:grid-cols-2">{shown.map((asset) => <div key={asset.id} className="rounded-xl border border-slate-200 bg-slate-950 p-3"><video src={asset.url} controls className="aspect-video w-full" /><p className="mt-2 text-sm text-white">{asset.name}</p></div>)}</div></div>
+  return <div><label className="field-label mb-4 max-w-lg"><span>Search video title</span><input className="field-control" value={search} onChange={(e)=>setSearch(e.target.value)} placeholder="Press enter or type a title"/></label><div className="grid gap-4 lg:grid-cols-2">{shown.map((asset) => <div key={asset.id} className="rounded-xl border border-slate-200 bg-slate-950 p-3">{fetalVisit ? <FetalCineTools asset={asset} /> : <video src={asset.url} controls className="aspect-video w-full" />}<p className="mt-2 text-sm text-white">{asset.name}</p></div>)}</div></div>
 }
 
 function Compare({ assets, all, toggle }) {

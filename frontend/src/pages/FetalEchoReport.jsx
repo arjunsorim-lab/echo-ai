@@ -1,3 +1,4 @@
+import FetalReferenceCalculator from '../components/FetalReferenceCalculator'
 import { useEffect, useMemo, useState } from 'react'
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import {
@@ -347,7 +348,7 @@ function FetalEchoReport() {
   const [searchParams] = useSearchParams()
   const [patients, setPatients] = useState([])
   const [selectedPatientId, setSelectedPatientId] = useState(searchParams.get('patientId') || '')
-  const [selectedVisitId] = useState(searchParams.get('visitId') || '')
+  const [selectedVisitId, setSelectedVisitId] = useState(searchParams.get('visitId') || '')
   const [activeMainTab, setActiveMainTab] = useState('scan')
   const [activeScanTab, setActiveScanTab] = useState('echo-details')
   const [activeImageTab, setActiveImageTab] = useState('images')
@@ -360,6 +361,10 @@ function FetalEchoReport() {
   const [savedScanId, setSavedScanId] = useState(scanId || '')
   const [isSaving, setIsSaving] = useState(false)
   const [statusMessage, setStatusMessage] = useState('')
+  const [reviewedFindings, setReviewedFindings] = useState(null)
+  const approvedFindings = reviewedFindings && String(reviewedFindings.scanId) === String(scanId)
+    && String(reviewedFindings.patientId) === String(selectedPatientId)
+    && String(reviewedFindings.visitId) === String(selectedVisitId) ? reviewedFindings.items : []
 
   const selectedPatient = useMemo(
     () => patients.find((patient) => String(patient.id) === String(selectedPatientId)),
@@ -488,7 +493,9 @@ function FetalEchoReport() {
         if (!result.success) return
 
         const scan = result.data
+        setReviewedFindings({ scanId: scan.id, patientId: scan.patient_id, visitId: scan.visit_id, items: scan.approved_fetal_findings || [] })
         setSelectedPatientId(scan.patient_id || selectedPatientId)
+        setSelectedVisitId(scan.visit_id || '')
         setSavedScanId(scan.id)
         setReport({
           ...deepClone(initialReport),
@@ -727,7 +734,7 @@ function FetalEchoReport() {
                   isNormalCommentsPopulated={isNormalCommentsPopulated}
                 />
               ) : (
-                <ImpressionPanel report={report} updateReport={updateReport} />
+                <><ImpressionPanel report={report} updateReport={updateReport} /><FetalReferenceCalculator key={savedScanId || scanId || 'new'} scanId={savedScanId || scanId} /></>
               )}
             </div>
           </section>
@@ -777,14 +784,14 @@ function FetalEchoReport() {
     </div>
     {isReportPreviewOpen && (
       <ReportPreviewModal
-        report={report}
+        report={{ ...report, approved_fetal_findings: approvedFindings }}
         patient={selectedPatient}
         visitId={selectedVisitId}
         onClose={() => setIsReportPreviewOpen(false)}
       />
     )}
     <FetalPrintReport
-      report={report}
+      report={{ ...report, approved_fetal_findings: approvedFindings }}
       patient={selectedPatient}
       visitId={selectedVisitId}
       isReportPreviewOpen={isReportPreviewOpen}
@@ -1886,6 +1893,13 @@ function FetalDocumentPages({ report, patient, visitId }) {
         </tbody>
       </table>
 
+      {report.approved_fetal_findings?.length > 0 && <>
+        <div className="report-section-banner avoid-break">Cardiologist reviewed findings</div>
+        {report.approved_fetal_findings.map((item) => <div key={item.id} className="avoid-break p-2 text-xs">
+          <p>Fetus {item.fetus_number} · Image #{item.media_id} · {item.reviewer} · {item.created_at} UTC</p>
+          <p className="whitespace-pre-wrap">{item.findings}</p>
+        </div>)}
+      </>}
       {/* Final Impression */}
       <div className="report-section-banner avoid-break">Final Impression</div>
       <div className="avoid-break my-2 p-3 bg-slate-50 border border-slate-200 rounded text-xs leading-relaxed text-black font-medium whitespace-pre-line">

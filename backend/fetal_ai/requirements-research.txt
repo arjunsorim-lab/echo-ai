@@ -1,0 +1,8 @@
+# Optional research model and scientific tooling, not needed for the basic app.
+torch>=2.2
+scipy>=1.12
+opencv-python-headless>=4.9
+pandas>=2.2
+matplotlib>=3.8
+
+open-clip-torch

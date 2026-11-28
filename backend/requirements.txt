@@ -2,3 +2,11 @@ fastapi>=0.110.0,<1.0.0
 uvicorn>=0.28.0,<1.0.0
 pydantic>=2.7.0,<3.0.0
 python-multipart>=0.0.9,<1.0.0
+
+numpy>=1.26,<3
+Pillow>=10,<12
+pydicom>=3,<4
+
+opencv-python-headless>=4.9,<5
+
+pymongo>=4.8,<5

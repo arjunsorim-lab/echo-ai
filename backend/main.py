@@ -1,4 +1,4 @@
-from fastapi import FastAPI, HTTPException, UploadFile, File, Query
+from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -9,8 +9,13 @@ import json
 from datetime import datetime, date
 import os
 import shutil
+import uuid
+import mimetypes
 
 app = FastAPI(title="Echo AI Backend", version="1.0.0")
+
+from fetal_ai.routes import router as fetal_ai_router
+app.include_router(fetal_ai_router)
 
 # CORS middleware
 app.add_middleware(
@@ -866,10 +871,17 @@ def get_scans():
 def get_scan(scan_id: int):
     conn = get_db()
     scan = conn.execute('SELECT * FROM scans WHERE id = ?', (scan_id,)).fetchone()
-    conn.close()
-    if not scan:
-        raise HTTPException(status_code=404, detail="Scan not found")
-    return {"success": True, "data": _map_scan_row(scan)}
+    try:
+        if not scan:
+            raise HTTPException(status_code=404, detail="Scan not found")
+        data = _map_scan_row(scan)
+        if scan['scan_type'].lower() == 'fetal echo':
+            from fetal_ai.routes import approved_findings
+            data['approved_fetal_findings'] = approved_findings(conn, scan)
+        return {"success": True, "data": data}
+    finally:
+        conn.close()
+
 
 @app.get('/api/scans/patient/{patient_id}')
 def get_scans_by_patient(patient_id: int):
@@ -1340,12 +1352,14 @@ def _normalize_table_name(resource: str) -> str:
         'report-templates': 'report_templates',
         'clinical-reports': 'clinical_reports',
     }
-    return table_map.get(resource, resource.replace('-', '_'))
+    if resource not in table_map:
+        raise HTTPException(404, 'Unsupported resource')
+    return table_map[resource]
 
 @app.get('/api/resources/{resource}')
 def list_resources(resource: str):
-    conn = get_db()
     table = _normalize_table_name(resource)
+    conn = get_db()
     
     # Check if table exists
     check = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
@@ -1368,8 +1382,8 @@ def list_resources(resource: str):
 
 @app.post('/api/resources/{resource}')
 def create_resource(resource: str, data: dict):
-    conn = get_db()
     table = _normalize_table_name(resource)
+    conn = get_db()
     
     cursor = conn.cursor()
     # Check if table exists, create if saved_queries / media_records
@@ -1418,8 +1432,8 @@ def create_resource(resource: str, data: dict):
 
 @app.put('/api/resources/{resource}/{item_id}')
 def update_resource(resource: str, item_id: int, data: dict):
-    conn = get_db()
     table = _normalize_table_name(resource)
+    conn = get_db()
     cursor = conn.cursor()
     
     processed_data = {}
@@ -1445,8 +1459,8 @@ def update_resource(resource: str, item_id: int, data: dict):
 
 @app.delete('/api/resources/{resource}/{item_id}')
 def delete_resource(resource: str, item_id: int):
-    conn = get_db()
     table = _normalize_table_name(resource)
+    conn = get_db()
     cursor = conn.cursor()
     cursor.execute(f'DELETE FROM {table} WHERE id = ?', (item_id,))
     conn.commit()
@@ -1455,19 +1469,82 @@ def delete_resource(resource: str, item_id: int):
 
 # Media Upload Endpoint
 @app.post('/api/media-upload')
-async def upload_media(file: UploadFile = File(...)):
+async def upload_media(file: UploadFile = File(...), patient_id: str = Form(''), visit_id: str = Form('')):
+    # Random filenames preserve existing originals and prevent path traversal.
+    filename = os.path.basename(file.filename or '')
+    if not filename:
+        raise HTTPException(status_code=400, detail='Filename is required')
+    conn = get_db()
+    if visit_id:
+        visit = conn.execute('SELECT patient_id, scan_type, visit_type FROM visits WHERE id = ?', (visit_id,)).fetchone()
+        if not visit or str(visit['patient_id']) != str(patient_id):
+            conn.close()
+            raise HTTPException(status_code=400, detail='Visit does not belong to the selected patient')
+    os.makedirs(UPLOADS_DIR, exist_ok=True)
+    stored_name = uuid.uuid4().hex + os.path.splitext(filename)[1].lower()
+    file_path = os.path.join(UPLOADS_DIR, stored_name)
     try:
-        os.makedirs(UPLOADS_DIR, exist_ok=True)
+        content = await file.read(50 * 1024 * 1024 + 1)
+        if len(content) > 50 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail='File exceeds the 50 MB upload limit')
+        if visit_id and (visit['scan_type'] or visit['visit_type'] or '').lower() == 'fetal echo' and os.path.splitext(filename)[1].lower() in ('.png', '.jpg', '.jpeg'):
+            from io import BytesIO
+            from PIL import Image, UnidentifiedImageError
+            try:
+                with Image.open(BytesIO(content)) as image:
+                    if image.format not in ('PNG', 'JPEG') or image.width * image.height > 40_000_000:
+                        raise ValueError('Invalid image format or dimensions')
+                    image.verify()
+            except (UnidentifiedImageError, OSError, ValueError) as exc:
+                raise HTTPException(status_code=422, detail='Invalid or corrupted PNG/JPEG image') from exc
+        with open(file_path, 'xb') as destination:
+            destination.write(content)
+        cursor = conn.execute(
+            'INSERT INTO media_records (patient_id, visit_id, name, type, size, status, url) VALUES (?, ?, ?, ?, ?, ?, ?)',
+            (patient_id, visit_id, filename, (mimetypes.guess_type(filename)[0] if file.content_type in (None, '', 'application/octet-stream') else file.content_type) or ('application/dicom' if filename.lower().endswith('.dcm') else 'application/octet-stream'), len(content), 'Ready', '/uploads/' + stored_name),
+        )
+        record = dict(conn.execute('SELECT * FROM media_records WHERE id = ?', (cursor.lastrowid,)).fetchone())
+        conn.commit()
+        return {'success': True, 'data': record}
+    except Exception:
+        conn.rollback()
+        if os.path.exists(file_path):
+            os.remove(file_path)
+        raise
+    finally:
+        conn.close()
 
-        file_path = os.path.join(UPLOADS_DIR, file.filename)
-        with open(file_path, "wb") as buffer:
-            content = await file.read()
-            buffer.write(content)
-        
-        rel_path = f"uploads/{file.filename}"
-        return {"success": True, "data": {"filename": file.filename, "path": rel_path, "url": rel_path}}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Upload failed: {str(e)}")
+@app.get('/api/media/{media_id}/dicom-preview')
+def dicom_preview(media_id: int):
+    """Generate a display-only preview for supported DICOM images."""
+    from io import BytesIO
+    from fastapi.responses import Response
+    from fetal_ai.image_processing import load_image, normalise
+    from PIL import Image
+    import numpy as np
+
+    conn = get_db()
+    try:
+        row = conn.execute('SELECT name, url FROM media_records WHERE id = ?', (media_id,)).fetchone()
+    finally:
+        conn.close()
+    if not row or not (row['name'] or '').lower().endswith('.dcm'):
+        raise HTTPException(status_code=404, detail='DICOM image not found')
+    url = row['url'] or ''
+    if not url.startswith('/uploads/') or os.path.basename(url) != url[len('/uploads/'):]:
+        raise HTTPException(status_code=400, detail='Invalid image storage reference')
+    try:
+        pixels, _ = load_image(os.path.join(UPLOADS_DIR, os.path.basename(url)))
+        import pydicom
+        ds = pydicom.dcmread(os.path.join(UPLOADS_DIR, os.path.basename(url)), stop_before_pixels=True)
+        display = normalise(pixels)
+        if getattr(ds, 'PhotometricInterpretation', '') == 'MONOCHROME1':
+            display = 1 - display
+        output = BytesIO()
+        Image.fromarray(np.uint8(display * 255)).save(output, format='PNG')
+        return Response(output.getvalue(), media_type='image/png')
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail='DICOM preview unavailable for this file') from exc
 
 app.mount('/uploads', StaticFiles(directory=UPLOADS_DIR, check_dir=False), name='uploads')
 
