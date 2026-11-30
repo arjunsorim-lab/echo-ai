@@ -2,6 +2,15 @@
 import math
 
 
+def validate_measurement_protocol(spec, measurement):
+    """Require an exact context match for every protocol-bound reference."""
+    fields = ('name', 'anatomical_view', 'cardiac_phase', 'measurement_method')
+    for field in fields:
+        expected = spec.get(field)
+        if not expected or measurement.get(field) != expected:
+            raise ValueError(f'Measurement does not match reference {field}')
+
+
 def evaluate_reference(spec, *, value, units, gestational_days, biometrics):
     for field in ('source', 'population', 'version', 'approved_by'):
         if not spec.get(field):

@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { workspaceService } from '../api/workspaceService'
 import { Section } from './WorkspaceUI'
 
-export default function FetalDicomCine({ imageId }) {
+export default function FetalDicomCine({ imageId, onAnalysis }) {
   const [metadata, setMetadata] = useState(null)
   const [frame, setFrame] = useState(0)
   const [marks, setMarks] = useState({})
@@ -13,6 +13,7 @@ export default function FetalDicomCine({ imageId }) {
   const [message, setMessage] = useState('')
   const [marking, setMarking] = useState(false)
   const [beats, setBeats] = useState([])
+  const [functionResult, setFunctionResult] = useState(null)
 
   async function selectRegion(event) {
     if (!marking || tracking) return
@@ -53,17 +54,28 @@ export default function FetalDicomCine({ imageId }) {
     }).catch(() => {})
     return () => { active = false }
   }, [imageId])
+  async function updateFunctionAnalysis() {
+    setMessage('')
+    try {
+      const numberOrNull = (value) => value === '' ? null : Number(value)
+      const result = (await workspaceService.analyseFetalCine(imageId, {
+        beats,
+        end_diastolic_frame: marks['End diastole'] ?? null,
+        end_systolic_frame: marks['End systole'] ?? null,
+        ed_area: numberOrNull(phaseSizes.edArea), es_area: numberOrNull(phaseSizes.esArea),
+        ed_dimension: numberOrNull(phaseSizes.edWidth), es_dimension: numberOrNull(phaseSizes.esWidth),
+      })).data
+      setFunctionResult(result)
+      onAnalysis?.(result)
+    } catch (error) {
+      setMessage(error.response?.data?.detail || 'Could not calculate cardiac cine measurements.')
+    }
+  }
   if (!metadata) return null
   const timing = metadata.timestamps_seconds
-  function decrease(diastole, systole) {
-    if (diastole === '' || systole === '') return null
-    const [ed, es] = [Number(diastole), Number(systole)]
-    return Number.isFinite(ed) && Number.isFinite(es) && ed > 0 && es > 0 && es <= ed ? 100 * (ed-es) / ed : null
-  }
-  const areaChange = decrease(phaseSizes.edArea, phaseSizes.esArea)
-  const shortening = decrease(phaseSizes.edWidth, phaseSizes.esWidth)
   const tracked = track?.track.find((item) => item.frame === frame)
-  const bpm = timing && beats.length > 1 ? 60 * (beats.length-1) / (timing[beats.at(-1)]-timing[beats[0]]) : null
+  const canMeasurePhases = marks['End diastole'] != null && marks['End systole'] != null && marks['End diastole'] < marks['End systole']
+    && ((phaseSizes.edArea !== '' && phaseSizes.esArea !== '') || (phaseSizes.edWidth !== '' && phaseSizes.esWidth !== ''))
   return <Section title="DICOM cine frames" description={metadata.timing_source || 'This recording has no usable acquisition timestamps.'}>
     <div className="relative inline-block max-w-full">
       <img className={`block max-h-96 max-w-full ${marking ? 'cursor-crosshair' : ''}`} src={workspaceService.dicomCineFrame(imageId, frame)} alt={`Cine frame ${frame + 1}`} onClick={selectRegion} />
@@ -87,9 +99,10 @@ export default function FetalDicomCine({ imageId }) {
       }}>{marking ? 'Cancel region selection' : 'Track cardiac region'}</button>
       {timing && <button type="button" className="secondary-button" disabled={beats.length > 0 && frame <= beats.at(-1)} onClick={() => setBeats([...beats, frame])}>Mark next beat</button>}
       {beats.length > 0 && <button type="button" className="secondary-button" onClick={() => setBeats([])}>Clear beats</button>}
+      {timing && <button type="button" className="secondary-button" disabled={beats.length < 2 && !canMeasurePhases} onClick={updateFunctionAnalysis}>Update cardiac function analysis</button>}
     </div>
     <p role="status" className="text-sm">{tracking ? 'Tracking region…' : message}</p>
-    {timing && beats.length > 0 && <p className="text-sm">Marked frames {beats.map((index) => index+1).join(', ')}{bpm !== null && ` · ${bpm.toFixed(1)} bpm from manual beat timing · unverified`}</p>}
+    {timing && beats.length > 0 && <p className="text-sm">Marked beat frames {beats.map((index) => index+1).join(', ')} · values are calculated after you update the scientific analysis.</p>}
     <div className="mt-2 flex gap-2">{Object.entries(marks).map(([phase, index]) => <button key={phase} type="button" className="secondary-button" onClick={() => setFrame(index)}>{phase} · frame {index + 1}</button>)}</div>
     {marks['End diastole'] != null && marks['End systole'] != null && marks['End diastole'] !== marks['End systole'] && <details className="mt-2">
       <summary>Manual systolic function calculations</summary>
@@ -98,8 +111,8 @@ export default function FetalDicomCine({ imageId }) {
         {Object.entries({ edArea: 'End-diastolic area (mm²)', esArea: 'End-systolic area (mm²)', edWidth: 'End-diastolic dimension (mm)', esWidth: 'End-systolic dimension (mm)' }).map(([key, label]) =>
           <label className="field-label" key={key}>{label}<input className="field-control" type="number" step="any" min="0" value={phaseSizes[key]} onChange={(event) => setPhaseSizes({ ...phaseSizes, [key]: event.target.value })} /></label>)}
       </div>
-      {areaChange != null && <p>Fractional area change {areaChange.toFixed(1)}% · unverified manual inputs</p>}
-      {shortening != null && <p>Fractional shortening {shortening.toFixed(1)}% · unverified manual inputs</p>}
+      {functionResult?.measurements?.filter((item) => item.unit === '%').map((item) => <p key={item.name}>{item.name} {item.value.toFixed(1)}% · unverified</p>)}
     </details>}
+    {functionResult && !functionResult.measurements.length && <p className="text-sm">No supported temporal measurement is available yet.</p>}
   </Section>
 }

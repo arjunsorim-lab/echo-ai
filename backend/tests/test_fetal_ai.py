@@ -1,5 +1,6 @@
 import asyncio
 import io
+import json
 import os
 import tempfile
 import unittest
@@ -8,13 +9,17 @@ import httpx
 from PIL import Image
 
 import main
-from fetal_ai.measurements import distance_mm, fractional_shortening
+from fetal_ai.measurements import cine_measurements, distance_mm, fractional_shortening, ventricular_ratio
 
 
 class FetalResearchTests(unittest.TestCase):
     def test_math_requires_calibration(self):
         self.assertEqual(distance_mm((0, 0), (3, 4), (1, 1)), 5)
         self.assertEqual(fractional_shortening(10, 7), 30)
+        self.assertEqual(ventricular_ratio(12, 10), 1.2)
+        cine = cine_measurements([0.0, 1.0, 2.0], [0, 1, 2], 0, 1,
+                                 ed_area=20, es_area=10, ed_dimension=6, es_dimension=3)
+        self.assertEqual([round(value['value'], 1) for value in cine], [60.0, 50.0, 50.0])
         with self.assertRaises(ValueError):
             distance_mm((0, 0), (3, 4), None)
 
@@ -56,10 +61,23 @@ class FetalResearchTests(unittest.TestCase):
                             self.assertEqual(original.read(), content.getvalue())
                         result = await client.post(f'/api/fetal-ai/images/{image_id}/analyse')
                         self.assertEqual(result.status_code, 200, result.text)
-                        self.assertEqual(result.json()['data']['image_quality']['width'], 16)
+                        self.assertEqual(result.json()['data']['metadata']['width'], 16)
+                        self.assertIsNone(result.json()['data']['image_quality'])
+                        db = main.get_db()
+                        db.execute('UPDATE fetal_ai_analysis SET montage_json=? WHERE media_id=?',
+                                   (json.dumps({'version': 4, 'regions': [], 'measurements': [
+                                       {'name': 'Cardiac axis', 'value': 46.6, 'unit': 'degrees',
+                                        'source': 'Printed text (OCR)', 'verified': False}]}), image_id))
+                        db.commit(); db.close()
+                        loaded_axis = await client.get(f'/api/fetal-ai/images/{image_id}')
+                        self.assertEqual(loaded_axis.json()['data']['measurements'][0]['value'], 46.6)
+                        self.assertEqual(loaded_axis.json()['data']['graphs'], [])
+                        ratio = await client.post(f'/api/fetal-ai/images/{image_id}/ventricular-ratio',
+                                                  json={'left_mm': 12, 'right_mm': 10})
+                        self.assertEqual(ratio.status_code, 200, ratio.text)
+                        self.assertEqual(ratio.json()['data']['value'], 1.2)
                         from unittest.mock import patch
                         import hashlib
-                        import json
 
                         db = main.get_db()
                         scan = db.execute(

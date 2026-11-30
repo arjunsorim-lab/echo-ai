@@ -10,9 +10,16 @@ from fetal_ai.cine import cine_metadata, extract_dicom_frame, track_template
 from fetal_ai.doppler import waveform
 from fetal_ai.measurements import contour_measurement
 from fetal_ai.references import evaluate_reference
+from fetal_ai.measurements import research_area_ratio
 
 
 class ResearchToolsTests(unittest.TestCase):
+    def test_focus_area_ratio_rejects_invalid_measurement_inputs(self):
+        self.assertAlmostEqual(research_area_ratio(2224, 11187, 0), 2224 / 11187)
+        self.assertIsNone(research_area_ratio(0, 11187, 0))
+        self.assertIsNone(research_area_ratio(2224, 11187, 0.02))
+        self.assertIsNone(research_area_ratio(2224, 1800, 0))
+
     def test_anisotropic_contours(self):
         region = {'bounds': [0, 0, 10, 10], 'mm_per_pixel_xy': [0.5, 2]}
         result = contour_measurement([(2, 2), (4, 2), (4, 4), (2, 4)],

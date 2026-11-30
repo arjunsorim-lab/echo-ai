@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { workspaceService } from '../api/workspaceService'
 import { Section } from './WorkspaceUI'
 
-export default function FetalSpectralTrace({ image, metadata }) {
+export default function FetalSpectralTrace({ image, metadata, onResult }) {
   const [points, setPoints] = useState([])
   const [trace, setTrace] = useState(null)
   const [message, setMessage] = useState('')
@@ -25,7 +25,9 @@ export default function FetalSpectralTrace({ image, metadata }) {
     setMessage('')
     setBusy(true)
     try {
-      setTrace((await workspaceService.traceFetalDoppler(image.id, points)).data)
+      const result = (await workspaceService.traceFetalDoppler(image.id, points)).data
+      setTrace(result)
+      onResult?.(result)
     } catch (error) {
       setMessage(error.response?.data?.detail || 'Waveform calculation failed.')
     } finally {

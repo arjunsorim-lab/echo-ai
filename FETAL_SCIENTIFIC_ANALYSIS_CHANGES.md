@@ -1,0 +1,550 @@
+# Fetal scientific analysis changes
+
+## Persistence and fetus isolation integration check
+
+File: `backend/tests/test_fetal_persistence_integration.py`.
+
+Relevant code:
+
+```python
+rejected = await client.post(base + f'/measurements/{original}/review',
+                             json={'state': 'approved', 'reason': 'no credential'})
+self.assertEqual(rejected.status_code, 401)
+```
+
+How it works: An HTTP client calls the real FastAPI routes. The test provisions a test-only reviewer token and substitutes an isolated in-memory collection for MongoDB. It saves a contour, corrects it, retrieves history, approves and rejects records, and corrects a panel label. It switches between two fetus assignments and checks JSON and CSV isolation.
+
+Why it was needed: Previous tests mocked reviewer authentication and individual database calls. This test exercises the route and authentication flow together without changing patient records.
+
+Scientific purpose: Preserve annotation and reviewer provenance and prevent cross-fetus use of saved measurements.
+
+Expected output: Unauthorized approval returns 401. Fetus B does not receive fetus A's measurement in JSON, CSV or review history. Returning to fetus A retrieves its history.
+
+Test result: The integration test passed; the complete fetal backend suite passed 19 tests. The test uses a substitute collection, not a running MongoDB service, and it does not test browser refresh or all annotation types. Existing tests emitted SQLite resource warnings.
+
+Remaining limitations: Live MongoDB persistence, concurrent paired-contour updates, frontend annotation editing and page-refresh retrieval still require integration testing. Legacy paired contour records saved before individual measurement records may not appear in dataset export.
+
+## Review correction
+
+File: `frontend/src/components/FetalReview.jsx`
+
+Function or component: `saveCorrection` in `FetalReview`.
+
+Previous problem: The function used `result` before it was declared. Every attempt to save a correction failed before the request reached the server.
+
+Code changed: Moved `const result = entry.result` above the first use.
+
+How the new code works: Both paired contours and individual landmark or chamber corrections can read the original saved measurement before building their request.
+
+Why this change was needed: The review workflow must be able to send corrections for recalculation and retain the original measurement history.
+
+NumPy or PyTorch concept used: None in this frontend change. The existing backend recalculates the measurement.
+
+Scientific purpose: Preserve the relationship between revised image annotations and their derived measurement.
+
+Expected frontend output: A correction request can be sent; the result or an error is displayed in Cardiologist review.
+
+Test result: Frontend production build passed. Live authenticated correction has not been verified.
+
+Remaining limitations: Authenticated storage and reviewer configuration are required. Paired contour updates need further review for atomic persistence.
+
+## Checklist
+
+- [ ] Anatomical recognition, panel review and persistence verified end to end
+- [ ] All requested annotation and measurement workflows verified
+- [ ] Dataset completeness and fetus isolation verified
+- [ ] All requested graphs and synthetic fixtures implemented and verified
+- [ ] Reference and longitudinal workflows verified
+- [ ] Model validation workflow verified against genuine labelled data
+- [ ] Browser workflow and regression checks completed
+
+### Seven graph workflows
+
+- [x] Cardiac axis graph rendered with an isolated OCR fixture.
+- [x] Cardiothoracic area ratio graph rendered with an isolated saved-record fixture.
+- [x] LV and RV area graph rendered with isolated saved-record fixtures.
+- [x] LA and RA area graph rendered with isolated saved-record fixtures.
+- [x] Ventricular dimension graph rendered with isolated saved-record fixtures.
+- [x] Valve diameter graph rendered with isolated saved-record fixtures.
+- [x] Great vessel diameter graph rendered with isolated saved-record fixtures.
+- [x] Seven frontend graph tests and production build passed.
+
+The fixtures verify React rendering in isolation. They do not verify live authenticated storage, annotation interaction, clinical accuracy, or browser behavior.
+
+## Seven scientific graph workflows
+
+File: `frontend/src/components/FetalScientificGraphs.jsx`. Function: `FetalScientificGraphs`.
+
+Relevant code: `const eligible = records.filter((row) => definition.names.includes(row.name) && row.unit === definition.unit && row.measurement_id && row.calibration && row.decision?.state !== 'rejected' && Number.isFinite(row.value) && row.value > 0)`.
+
+How and why: Each definition lists the names and units produced by the existing measurement endpoints. Only saved, calibrated, non-rejected numeric records are graphed. Records are separated by view, cardiac phase, method and reference protocol. Each graph shows its source image or explains the missing inputs. Saved landmark-angle candidates and the printed OCR axis are displayed separately.
+
+Scientific purpose: Link a graph to its anatomical source and avoid treating incompatible measurements as the same observation. OCR remains explicitly unverified.
+
+NumPy or PyTorch: Neither is used in this React component; the existing backend supplies calculated values.
+
+Expected output: Seven named cards. A card displays actual eligible values and the source ultrasound, or the annotations and calibration needed to display a graph.
+
+Test result: Seven synthetic rendering fixtures passed. Live review storage and browser interaction were not tested.
+
+File: `frontend/src/components/FetalScientificAnalysis.jsx`. Function: `FetalScientificAnalysis`.
+
+Relevant code: `<FetalScientificGraphs image={image} axis={axisMeasurement} records={savedMeasurements} />`.
+
+How and why: The existing page passes its currently selected image, OCR result, and fetus-scoped review history into the graph cards. Superseded records are removed by the existing page logic.
+
+Scientific purpose: Keep graph data connected to its source image and measurement review status.
+
+Test result: Production build passed. The fixture suite tests the graph component directly; live retrieval was not tested.
+
+File: `frontend/src/components/ScientificBarChart.jsx`. Function: `ScientificBarChart`.
+
+Relevant code: `records.filter((row) => row.measurement_id && row.decision?.state !== 'rejected' && row.calibration && Number.isFinite(row.value) && row.value > 0 && row.unit === unit)`.
+
+How and why: Charts now display saved unreviewed candidates as well as approved measurements, label their status, and exclude rejected entries. The component shows a source image above the graph. It withholds standard deviation because the existing records do not establish independent repeated acquisitions.
+
+Scientific purpose: Present actual candidates without implying approval or creating uncertainty estimates from unrelated frames.
+
+Test result: Seven synthetic graph rendering tests passed.
+
+File: `frontend/tests/fetal-scientific-graphs.mjs`. Function: seven Node test cases.
+
+Relevant code: `renderToStaticMarkup(React.createElement(Graphs, { image: source, records }))`.
+
+How and why: The tests render each graph with isolated synthetic records and check its source image, value, unit and sample count. They also check that rejected records produce input guidance. Synthetic values are never sent to the application.
+
+Test result: `node --test tests/fetal-scientific-graphs.mjs`: 7 passed. `npm run build`: passed with the existing bundle-size warning.
+
+## Phase 1: calibration and anatomical calculations
+
+File and function: `backend/fetal_ai/measurements.py`, `validated_spacing`, `chamber_area`, `contour_measurement`, and `cardiac_axis_degrees`.
+
+Code changed: `spacing = np.asarray(region.get('mm_per_pixel_xy', []), dtype=float)` followed by checks for two finite positive numbers. The cardiac-axis vector calculation also checks both vectors before using `np.dot` and `np.arctan2`.
+
+How and why: The code rejects missing, zero, negative, or non-finite pixel spacing before multiplying polygon area by the pixel dimensions. It rejects invalid vectors before calculating an angle. This prevents invalid calibration from becoming an area in square millimetres.
+
+Scientific purpose: Calibrated area requires valid horizontal and vertical pixel spacing. The angle is a geometric candidate and still requires a clinically approved directional protocol.
+
+Expected output: Invalid calibration or vectors produce an error rather than a numerical result.
+
+Test result: Seven focused tests passed, including synthetic invalid spacing and vector cases.
+
+File and function: `frontend/src/components/FetalScientificAnalysis.jsx`, ventricular ratio effect.
+
+Code changed: `comparableVentricles` requires matching image, panel, view, calibration and millimetre units before requesting a ratio.
+
+How and why: Both dimensions must come from the same measurement context before they are divided. This reduces the risk of combining unrelated annotations.
+
+NumPy or PyTorch concept: NumPy arrays, finite checks, vector norms and dot products. No model operation was changed.
+
+Expected output: A candidate ratio appears only for compatible annotations; clinician review remains necessary.
+
+Test result: Frontend production build passed. Browser verification pending.
+
+## Phase 2: dataset fields
+
+File and function: `backend/fetal_ai/routes.py`, `scientific_dataset`.
+
+Code changed: Added `fetus_id`, `panel_id`, `anatomical_structure`, and `annotation_coordinates` to the JSON and CSV columns. The fetus identifier comes from the already scoped saved record; source OCR has no assigned fetus in this export.
+
+How and why: Coordinates and panel identifiers identify the evidence behind a value. The fetus identifier distinguishes records from different fetuses. A missing structure is left empty rather than guessed.
+
+NumPy or PyTorch concept: None; the existing Pandas DataFrame organizes the records.
+
+Scientific purpose: Keep provenance beside values when exporting results.
+
+Expected output: The dataset and CSV include the new columns where the saved data supplies them.
+
+Test result: Two existing dataset tests passed. A live multi-fetus storage test remains outstanding.
+
+## Phase 3: graph source and valve groups
+
+File and function: `frontend/src/components/FetalScientificAnalysis.jsx`, `graphFamily` and Scientific Graphs.
+
+Code changed: The selected source image is shown above available graphs. Mitral and tricuspid measurements use a separate group from aortic and pulmonary valve measurements.
+
+How and why: The image gives the reader visual context; valve groups preserve the distinction between the two comparisons. Graphs still require existing reviewed and calibrated records.
+
+Scientific purpose: Help a reviewer associate a graph with its source and avoid combining unrelated valve measurements.
+
+NumPy or PyTorch concept: None; React renders the existing measurement records.
+
+Expected output: The source image and appropriate chart groups appear when eligible measurements exist.
+
+Test result: Frontend production build passed. Individual graph fixtures and browser verification remain outstanding.
+
+## Phase 4: regression checks
+
+The fetal backend test suite passed 18 tests, including the new calibration tests. The production frontend build passed with the existing bundle-size warning. Live authenticated persistence and full browser workflow have not been checked.
+
+## Final integration checks
+
+In `backend/fetal_ai/routes.py`, the paired contour endpoint saves all three calculated measurements and the contour summary with one MongoDB update.
+
+```python
+updated = collection.update_one(query, {
+    '$push': {'chamber_contour_history': {'$each': events}, 'contour_history': document},
+    '$set': {'contours': document},
+})
+```
+
+The query checks the current fetus assignment and blocks corrections if any previous measurement ID has already been replaced. One update keeps the records together if two requests arrive at the same time. Saving evidence leaves its verification status unchanged.
+
+In `backend/tests/test_fetal_persistence_integration.py`, the real MongoDB test sends the same correction twice concurrently and expects one success and one conflict.
+
+```python
+self.assertEqual(sorted([first.status_code, second.status_code]), [200, 409])
+```
+
+This test checks that only one correction becomes current, then reads the saved values through the dataset endpoint. The contour unit test now inspects the single database write for all three records.
+
+- Backend suite with a temporary loopback MongoDB instance passed 19 tests. The HTTP fixture supplied simulated image metadata and used real MongoDB for authenticated writes and retrieval.
+- Seven isolated graph rendering tests passed. The production build passed with the existing bundle size warning.
+- The existing JPEG produced nine montage panels and OCR read 46.6° with the printed 15°–55° interval.
+- Chrome reached Images & DICOM. The fixture patient selector did not resolve, so the full browser workflow, including refresh and retrieval, remains unverified.
+- These checks cover software behavior. Clinical validation requires independent evidence.
+
+## Final verification rerun
+
+File: `backend/tests/test_fetal_persistence_integration.py`.
+
+Relevant code:
+
+```python
+superseded_ids = set(condition.get('$nin', []))
+if any(row.get('supersedes') in superseded_ids
+       for row in doc.get('chamber_contour_history', [])):
+    return SimpleNamespace(matched_count=0)
+```
+
+How it works: The isolated Mongo test double evaluates the same `$nin` condition used by the route to prevent two requests from correcting the same saved contour at once. This keeps the concurrency test aligned with the production database query.
+
+## Complete isolated browser workflow
+
+The earlier statement that the full browser flow was unverified is superseded by the end-to-end run below. I used a temporary SQLite database, a temporary MongoDB instance, and a temporary frontend/backend on ports 3001/8003. The existing local application and its records were left untouched.
+
+Browser workflow: Uploaded the supplied `fetal_echo_image.jpeg` into a disposable patient/visit. The page displayed nine montage regions and extracted the printed cardiac axis as 46.6° with a 15°–55° source interval, marked unverified. Selected Panel 5, assigned the fixture image to a synthetic fetus, corrected its view to “Short-axis views,” saved panel review, refreshed the page, and retrieved the same reviewer, reason, label and timestamp.
+
+Annotation and calculation: Uploaded an explicitly synthetic calibrated DICOM phantom to the same isolated record, drew heart and thorax contours in the browser, and saved them. The backend used the DICOM calibration and NumPy contour calculation to produce cardiac area 665.16 mm², thoracic area 3958.00 mm², and cardiothoracic area ratio 16.8055%. These values belong only to the synthetic test phantom; they are not measurements from the supplied fetal image.
+
+Review and graph: The temporary authorized test reviewer approved the three phantom measurements with a reason identifying the test as synthetic. The browser displayed the cardiothoracic ratio graph from the saved record (n=1, no standard deviation). The other six graph cards displayed their missing-input requirements. Reloading and reopening the test image restored saved measurements, reviewer decisions, source contours and the graph.
+
+Export/API: Downloaded the CSV through the page and checked its three rows, including measurement values, units, synthetic fetus ID, approval state and reviewer. API checks confirmed nine JPEG montage regions, the unverified OCR axis, the saved synthetic measurements, the saved panel review, and the persisted measurement review history. The browser run used an isolated authorized test account; it does not establish cardiologist review or clinical approval.
+
+Test results (rerun after the browser check): backend suite `python -m pytest tests -q`: 19 passed, with two existing FastAPI lifecycle deprecation warnings. Seven graph fixture tests `node --test tests/*.mjs`: 7 passed. Frontend production build `npm run build`: passed with the existing 1.06 MB bundle-size warning. The browser workflow above passed in the temporary local stack. The model checkpoint was unavailable in this temporary stack, so the image workflow verified montage/OCR and manual annotations rather than AI inference. The CSV downloaded through the browser contained the three saved phantom measurements with units, fetus ID, approval state and reviewer.
+
+Remaining external work: Clinical validation cannot be completed by software tests. It requires qualified fetal cardiologists, representative expert-labelled cases, and an approved measurement/reference protocol. No clinical accuracy or model approval is claimed.
+
+## Graph headings show current measurements
+
+## DPC-MSGATNet research investigation
+
+### Numbered output and image-specific review
+
+Chamber card follow-up: `FetalScientificGraphs` now displays the extracted source panel, DPC segmentation overlay and actual numbered pixel counts inside both chamber comparison cards, without assigning unverified LV/RV/LA/RA names. In `FetalScientificAnalysis`, selecting a panel as a four-chamber view starts the existing analysis request. This is not fully automatic view identification. Synthetic graph fixtures passed 15/15, focused backend tests passed 3/3, and the production build passed with its existing bundle-size warning. Browser verification was blocked because the browser access host was unavailable. The running backend on port 8002 predates the DPC endpoint and must be restarted with the research startup script. The author-provided numeric chamber mapping remains unverified; the cards cannot truthfully report named chamber measurements without an authorised image-specific review.
+
+Follow-up: the chamber comparison cards now expose the existing four-chamber segmentation action and link directly to image-specific class review when numbered masks are available. A missing DPC result after segmentation reports that the backend needs restarting. Reviewed chamber counts from the same label map are grouped together even if phase was not recorded; counts from different masks, panels, images or review states remain separate. This does not infer the anatomical class mapping. The currently running port 8002 process predates the chamber endpoint, does not have `ECHO_FETAL_CHAMBER_CHECKPOINT`, and does not expose reviewer/MongoDB configuration. Frontend graph tests passed 14/14, focused backend tests passed 3/3, and the production build passed with its existing bundle warning. The updated controls were not browser-tested in this follow-up.
+
+`backend/run-fetal-research.sh` exports `ECHO_FETAL_CHAMBER_CHECKPOINT` pointing to the existing author checkpoint. `routes.analyse` calls `segment_unlabelled(frame, checkpoint)` only after explicit four-chamber panel confirmation, stores the original-panel label PNG and pixel counts, and returns a coloured overlay. `chamber_segmentation.research_overlay` blends actual PyTorch class predictions with the image using NumPy; index 0 is left uncoloured without identifying it as background. Counts use string keys because MongoDB rejects integer document keys; the initial isolated browser run exposed that error, and a rerun passed after correction.
+
+### FOCUS comparison and class-mapped chamber graph verification
+
+The supplied FOCUS program now runs from the confirmed panel's source crop, and the cardiothoracic card distinguishes its raw mask ratio from the quality-gated result. A thorax mask touching the panel boundary is flagged as possibly clipped; the page labels its 19.88% ratio as an unverified research candidate and does not call it a clinical measurement. The card also shows the selected image crop, overlay, FOCUS reference distribution (n=50, mean 23.41%, sample SD 3.37 percentage points), and the supplied evaluation metrics.
+
+For DPC-MSGATNet, the documented channel order is displayed as a provisional mapping and remains subject to image-specific reviewer correction. On the actual uploaded image, the app displayed mapped model areas (LV 19,949; LA 187; RV 423; RA 338 pixels²) and passed those records to the existing LV/RV and LA/RA graph cards. These raw predictions remain unverified research candidates; the large class-0 region is a visible quality concern and must not be treated as a validated chamber boundary. Source: [DPC-MSGATNet paper](https://doi.org/10.1007/s40747-023-00968-x).
+
+In `backend/fetal_ai/measurements.py`, `research_area_ratio` calculates the candidate with NumPy after checking positive areas, heart smaller than thorax, and mask containment. In `backend/fetal_ai/focus_comparison.py`, the candidate is retained separately from the quality-gated ratio so the UI can show both the value and the clipping flag. `FetalScientificAnalysis.jsx` adds FOCUS areas and mapped DPC class areas to the measurement table and graph inputs. `FetalScientificGraphs.jsx` renders the ratio marker and comparison cards from those dynamic records. The graph fixture assertions were aligned with the published mapping copy, and the test fixture now supplies the area labels it checks.
+
+Live Chrome verification used the existing `fetal_echo_image.jpeg` record and the user-confirmed Panel 2. The browser showed nine montage panels; source OCR returned 46.6° and the printed 15°–55° interval; inference displayed the FOCUS masks and DPC numbered overlay; FOCUS areas were 2,224 and 11,187 pixels², with a 19.88% research candidate; and the LV/RV and LA/RA graphs displayed the image-specific DPC values. The thorax edge warning remained visible. Browser console showed only existing React Router future-flag warnings.
+
+Verification after the fixes: focused backend tests `python -m pytest tests/test_fetal_research_tools.py tests/test_chamber_segmentation.py -q` passed 8/8; graph tests `node --test tests/fetal-scientific-graphs.mjs` passed 17/17; `npm run build` passed with the existing >500 kB bundle warning. This verifies software flow and rendering only. The model predictions and OCR are not clinically validated.
+
+`FetalScientificGraphs` displays the overlay and dynamic class counts as unverified research output. An authorised reviewer can assign the five numeric classes for one image, including background, using `review_chamber_classes`. The endpoint checks distinct class assignments, reviewer credentials, a reason, current fetus assignment and nonempty masks; it counts pixels with NumPy and saves four unverified candidate records and an audit event. It does not auto-approve any measurement or establish a global class mapping. Re-identification supersedes the earlier records for the same panel. The existing annotation tool can provide manually redrawn contours; direct editing of a predicted pixel mask is not implemented. The current review form cannot approve uncalibrated pixel measurements.
+
+The supplied JPEG was uploaded into a disposable SQLite/MongoDB instance. In the browser, selecting its source-labelled panel 2 and running segmentation succeeded after the MongoDB key fix. The page showed an overlay and counts `0:19949, 1:187, 2:423, 3:338, 4:410` pixels² for the extracted 143×149 panel. These counts reflect the app's current crop and can differ from independently cropped test files. The clinical class identities remain unknown. Isolated API integration tests covered authorised identification, invalid duplicate classes, remapping, persistence and fetus isolation; no clinician identified the real image during the browser check. Focused backend tests passed 5/5; graph tests passed 13/13; production build passed with its existing bundle-size warning. Existing patient data and the running production-like backend were not changed. Restart the research backend to load the new endpoint and checkpoint setting.
+
+File: `backend/fetal_ai/chamber_segmentation.py`; functions `load_model` and `segment_unlabelled`. The official MIT-licensed architecture is retained in `backend/fetal_ai/dpc_msgatnet/`, including its licence. The author-provided checkpoint is stored outside the repository at `~/echo-ai-models/dpc-msgatnet/author-checkpoint.pth` (SHA-256 `71c0a03ef653d153976c02d32c004c4df34ef32af43e3e251a5649db90ff8aa8`). The weights loaded strictly with `torch.load(..., weights_only=True)` on CPU; the adapter uses the original 224×224 nearest-neighbour RGB resize, scales values to [-1, 1], and selects output indices with PyTorch `argmax`. NumPy counts each index and nearest-neighbour resizing returns them to the source image coordinates.
+
+Actual output: official `000731.jpg` produced tensor shape `(1, 5, 224, 224)` and index counts `{0: 42986, 1: 1240, 2: 1630, 3: 1400, 4: 2920}`. The source-labelled second panel of `fetal_echo_image.jpeg` produced `(1, 5, 224, 224)`, resized to `(149, 143)`, with index counts `{0: 19949, 1: 187, 2: 423, 3: 338, 4: 410}`. These are unlabelled model outputs, not chamber areas or validated patient measurements. The author's test images contain no ground-truth masks and the code does not map numeric indices to chamber names. The paper names five classes but does not explicitly establish their numeric IDs; output channel 0 also covers most pixels, so its listed conceptual order cannot safely be treated as numeric indexing. The adapter deliberately has no clinical graph or review integration until the author supplies the class-index mapping or labelled ground truth.
+
+Model startup: the live port 8002 process uses `backend/.venv/bin/python`, where `import torch` raises `ModuleNotFoundError`, and its visible environment does not configure the research manifests. The existing `backend/run-fetal-research.sh --noncommercial-research` uses the separate Python 3.11 environment and manifests; a startup notice now explains that stale analyses need rerunning. In that environment FOCUS ran on the test panel in the previous check, and FetalCLIP ran during this check (top similarities: aortic arch 0.214, five-chamber 0.206, four-chamber 0.200; these are unverified prompt similarities). Existing live services were not restarted.
+
+Verification: focused backend tests passed 3/3 and frontend graphs passed 12/12; production build passed with the existing bundle warning. An initial backend test invocation accidentally combined Python 3.13 with the Python 3.11 package path and failed collection; the normal environment rerun passed. No clinical approval, named chamber measurements, expert review, or browser workflow is claimed.
+
+Chamber-area comparison: `FetalContours` lets the user record systole or diastole with each manual chamber contour; `routes.py` stores the phase with the existing NumPy polygon-area result, and `FetalReview` preserves it during correction. `FetalScientificGraphs` groups values only when image, panel, frame, phase, method, units and review status match; it links to the contour tool. Uncalibrated screenshots produce unverified pixels², never mm². The frontend graph suite passed 12 tests, including separate synthetic LV/RV and LA/RA comparisons and different-panel isolation. Focused backend tests passed 4 tests, and the production build passed with its existing size warning. The new phase selection and complete annotation workflow have not been verified in the browser; existing patient records were not changed.
+
+Cardiothoracic graph card: `FetalScientificGraphs` now offers explicit panel confirmation and calls the existing `segmentRegion` handler, displays FOCUS mask pixel counts and an unverified overlay, and explains missing or non-contained masks. `ScientificBarChart` no longer calls every displayed candidate saved. Existing NumPy mask counting remains unchanged. Browser on port 3000 displayed the new panel selection for the existing JPEG; no patient data was altered. Isolated frontend fixtures: 10 passed including non-contained masks; focused backend tests: 5 passed; production build passed with bundle warning. FOCUS inference on the actual image was separately run in the configured research Python environment in the prior check; the browser action has not been run against the current backend.
+
+Latest integration: `workspaceService.fetalDataset` retrieves existing fetus-scoped measurement records; `FetalScientificAnalysis` loads them when an image is selected and refreshes after annotation saves or review updates. `FetalScientificGraphs` and `ScientificBarChart` display manually traced chamber areas in pixels² as unverified research candidates when calibration is missing. Physical dimensions still require calibrated DICOM. No values are manufactured. The live page at port 3000 displayed the source OCR axis and the new empty-state instructions, but the selected image had no saved contour results; no patient annotations were changed. Focused backend tests passed 5/5, graph tests passed 9/9 including pixel and FOCUS candidate fixtures, and the frontend build passed with its existing bundle warning. The live FOCUS inference and full annotation workflow remain unverified in the running backend.
+
+FOCUS candidate integration: `FetalScientificAnalysis` passes a contained FOCUS mask ratio as an unverified research candidate; `FetalScientificGraphs` and `ScientificBarChart` display it with its segmentation overlay. NumPy counts mask pixels in the existing inference code. Direct inference on the source-labelled second panel of the existing JPEG using `/Users/user/echo-ai-models/focus-v2/manifest.json` produced 1035 cardiac pixels and 4236 thoracic pixels (24.43%); this has not been clinically reviewed. The model only supports cardiac and thoracic masks. An initial invocation without the configured Python package path failed with `ModuleNotFoundError: No module named 'torch'`; using the research script's PYTHONPATH succeeded. Focused backend tests: 5 passed; graph tests: 7 passed; build passed with bundle warning. Browser workflow and remaining annotation graphs were not verified in this run.
+
+Follow-up: `FetalScientificGraphs` previously still required a saved ID, so calculated candidates were filtered out before reaching the chart. It now accepts calibrated candidates and uncalibrated same-image contour ratios, and separates approved from unverified records. `ScientificBarChart` uses the same eligibility rule. Seven existing graph tests and the production build passed; the running image #4 API returned nine panels and OCR 46.6° (15°–55°). This does not verify segmentation or the full requested annotation workflow.
+
+Files: `frontend/src/components/FetalScientificAnalysis.jsx` and `frontend/src/components/ScientificBarChart.jsx`.
+
+Code: Scientific Graphs now receives saved measurements plus newly calculated measurements in the current session, avoiding duplicate rows when a saved record is loaded. The chart accepts calibrated candidate measurements even before they have a saved measurement ID; its existing status label continues to identify these as unverified.
+
+Why: Measurements should appear under their graph headings when calculated, instead of requiring CSV export or waiting for the reviewer history load. CSV remains an optional download.
+
+Scientific method: No new NumPy or PyTorch calculation was added. The chart displays the existing calibrated annotation result and preserves its verification state.
+
+Expected output: A valid calculated chamber area, dimension, valve diameter, vessel diameter or geometric angle appears in its matching graph beneath that heading. Missing or uncalibrated values remain excluded.
+
+Test result: Seven graph fixture tests passed (`node --test tests/*.mjs`); production build passed with the existing large-bundle warning. Browser rendering of a newly calculated candidate beneath each heading has not yet been exercised after this change.
+
+FOCUS public dataset comparison integration (30 November 2026):
+
+- `backend/fetal_ai/focus_comparison.py` loads the supplied checkpoint once, runs the supplied preprocessing and network on the selected crop, and counts predicted pixels with `np.count_nonzero`. NumPy computes the histogram, mean and sample standard deviation from the supplied test-set CSV. It withholds a ratio when the masks fail geometry checks. This is research output, not a clinical reference.
+- `backend/fetal_ai/routes.py` passes the selected panel coordinates to FOCUS and DPC, includes the FOCUS comparison in the analysis response, and retains panel identity. `backend/run-fetal-research.sh` configures the supplied Downloads folder when present.
+- `frontend/src/components/FetalScientificGraphs.jsx` shows the crop, predicted overlay, counts, dataset histogram, metrics and verification warnings within the existing cardiothoracic card. `FetalScientificAnalysis.jsx` passes the current analysis to the graph and uses source labels where an unambiguous four-chamber panel is available.
+- Live analysis of existing image 4, user-confirmed panel 2: 2,224 heart pixels, 11,187 thorax pixels; ratio withheld because the predicted thorax touches the panel edge. Dataset: 50 test images, mean 23.4079%, sample SD 3.3746 percentage points. Supplied held-out mean Dice: heart 0.7473, thorax 0.8292. DPC returned numbered regions without an established anatomical class mapping.
+- Verification: 16 frontend tests passed, 8 focused backend integration tests passed with isolated MongoDB, and the production build passed with the existing bundle-size warning. A server-rendered check used the actual response. The interactive browser workflow was not verified because browser automation was unavailable. The running backend on port 8002 was restarted to load the new configuration.
+
+## Latest verification supersedes earlier status notes (30 November 2026)
+
+The current browser run did complete on port 3000 using image #4 and the explicitly confirmed Panel 2. The UI showed nine montage panels, OCR axis 46.6° with printed 15°–55°, actual FOCUS masks and histogram, the supplied model metrics, DPC numbered overlay, and both chamber comparison charts. FOCUS output was cardiac 2,224 pixels², thoracic 11,187 pixels², and 19.88% unverified candidate ratio; the thorax touches the crop edge, so the clipping warning remains. DPC output was LV 19,949, LA 187, RV 423, RA 338 pixels² based on the published provisional class order; these labels remain unverified and class 0's unusually large area needs reviewer correction/rejection before interpretation.
+
+Current checks: backend focused tests 8/8; frontend graph tests 17/17; `npm run build` passed with the existing chunk-size warning. The first graph test run exposed two stale assertions/fixture omissions; those tests were corrected and the full graph suite then passed. Browser console contained only existing React Router future warnings.
+
+The browser run verified segmentation display and graph population, not DPC reviewer submission, persistence after reviewer correction, or an end-to-end FOCUS review. No clinical validation is claimed. Earlier statements in this file that the browser workflow was not verified or that the page had no dynamic ratio/chamber graph results are superseded by this entry.
+
+## Reviewer correction retrieval fix (30 November 2026)
+
+`backend/fetal_ai/routes.py:get_analysis` now looks up the latest authenticated review for the exact mask, panel and fetus. For an identified mask, it restores the saved class-to-anatomy map and recomputes each class area from the persisted label map with `np.count_nonzero`. This fixes the refresh bug where the backend retained the review audit but returned the model's default class mapping. The review response also returns the image-specific mapping, counts, reviewer, timestamp and reason.
+
+`FetalScientificGraphs.jsx` passes the saved review response to `FetalScientificAnalysis.jsx`; the analysis state updates immediately and refreshes the saved measurement dataset. Raw provisional DPC candidates are hidden after identification or rejection so saved, reviewer-labelled records drive the LV/RV and LA/RA graphs without duplicate model bars. The measurement status remains a research candidate; class identification is not clinical approval.
+
+The integration test now identifies classes, retrieves the mapping and pixel counts through a fresh GET, corrects an assignment, retrieves the corrected result again, rejects the mask, and confirms fetus scoping. The first run exposed string class IDs during NumPy counting; converting IDs back to integers fixed it. Final tests: backend review/research suite `python -m pytest tests/test_fetal_persistence_integration.py tests/test_chamber_segmentation.py tests/test_fetal_research_tools.py -q` passed 10/10; frontend graph suite passed 17/17; production build passed with the existing large-chunk warning. The actual image browser run verifies inference display and graph values; reviewer correction on that live case was intentionally not submitted. Qualified clinical review and validation remain external requirements.
+
+## Measurement pipeline quality and calibration correction (30 November 2026)
+
+This entry supersedes earlier notes that treated DPC pixel counts as chamber area results or placed a FOCUS ratio on the graph despite a clipped thoracic mask.
+
+### DPC-MSGATNet validation and class mapping
+
+`backend/fetal_ai/chamber_segmentation.py` keeps the author model and checkpoint. The published paper describes its five output classes in order as LV, LA, RV, RA and Background. The official test code uses `gray=no`, 224×224 nearest-neighbour resizing, tensor conversion and per-channel normalization with mean and standard deviation 0.5; the adapter already used RGB and the mathematically equivalent [0, 255] to [-1, 1] transform. Its strict state-dict load succeeded, output is `(1, 5, 224, 224)`, and `argmax` returns the same winning channel as softmax followed by argmax.
+
+`assess_prediction_quality(labels)` now blocks area and ratio outputs when any class is missing, a predicted anatomical class touches the panel border, or one chamber takes more than 80% of the panel. The 80% value is a conservative software sanity guard, not a medical threshold or a claim of validation. It caught the actual failure: Panel 2 gives class 0 93.63% of panel pixels. The author repository's five included test JPEGs also gave class 0 shares of 85.67%, 86.05%, 90.87%, 86.59% and 90.31%; all are withheld by this guard. The checkpoint runs, but its masks are not currently suitable as measurements. The public repository does not include paired labelled masks for these sample JPEGs, so sensitivity, Dice and IoU cannot be measured here. The paper reports class order, but local class-to-anatomy accuracy cannot be independently checked without those masks.
+
+```python
+dominant_fraction = float(fractions[:4].max())
+if dominant_fraction > MAX_SINGLE_CHAMBER_FRACTION:
+    flags.append("A predicted chamber exceeds the technical mask sanity limit.")
+```
+
+This uses NumPy to count class labels and express each class as a fraction of the source panel. Failed predictions remain available as an overlay and collapsed developer diagnostics; they do not create graph bars or reviewer measurement records. The API repeats the quality check when a reviewer tries to identify classes, and recomputes it for old cached masks.
+
+### Calibration and supported measurements
+
+`selected_frame_spacing(metadata, frame_bounds)` accepts DICOM spacing only if exactly one ultrasound spatial region covers the entire selected panel. `calibrated_class_areas(pixel_counts, spacing)` multiplies each original-coordinate mask count by the two millimetre-per-pixel spacings. This produces mm² only when calibration is finite, positive and panel-matched. The helper is not used for the supplied JPEG because it has no calibration.
+
+`same_frame_area_ratios(anatomical_pixel_counts, quality_control)` uses NumPy `divide` to calculate LV/RV and LA/RA ratios only after mask QC passes and all four chambers have nonzero counts. It returns no ratios after failed QC. These are dimensionless same-frame values; they do not depend on pixel resolution. The frontend now reads these API calculations instead of dividing model counts in JavaScript.
+
+```python
+if not quality_control.get('measurements_eligible'):
+    return None
+ratios[name] = float(np.divide(values[0], values[1]))
+```
+
+The supplied FOCUS inference has 2,224 cardiac pixels and 11,187 thoracic pixels in its internal diagnostics. Its thoracic mask touches the panel border, so the image ratio is now `None` and the imported-image marker is not drawn. The FOCUS reference distribution remains visible because it is based on equivalent cardiothoracic ratios: 50 held-out records, mean 23.4079%, sample SD 3.3746 percentage points. The provided model metrics are displayed as source-reported metrics; they were not recalculated in this run.
+
+### Frontend presentation
+
+`FetalScientificAnalysis.jsx` puts mm² chamber areas, dimensionless ratios and other eligible measurements in the primary table. Raw `pixels²` rows are placed under a collapsed developer diagnostics section. `FetalScientificGraphs.jsx` does the same for DPC and FOCUS mask pixel counts, shows mask overlays, and suppresses the FOCUS candidate marker if clipping or containment checks fail. `ScientificBarChart.jsx` no longer renders raw pixel areas. LV/RV and LA/RA comparison cards accept calibrated mm² or QC-passed same-frame ratios, and reject rows with quality flags.
+
+### Verification
+
+- Exact `backend/uploads/fetal_echo_image.jpeg`: nine montage panels, source OCR 46.6° and printed 15°–55° interval. Panel 2 was selected from the user-confirmed four-chamber label and crop coordinates `[148, 0, 143, 149]`; this run's panel-label OCR returned no view label. Output tensor `(1, 5, 224, 224)`; class counts `{0: 19949, 1: 187, 2: 423, 3: 338, 4: 410}`; DPC measurement status: withheld (class 0 is 93.63%, and a predicted anatomical mask touches the crop boundary).
+- The same panel resized 2× produced class fractions differing by at most 0.00108 (about 0.11 percentage points). This checks numerical stability of the model's image-size normalization, not segmentation correctness.
+- FOCUS mask calculation tests: valid synthetic same-frame masks produced a 100/900 ratio and calibrated areas of 12.5 mm² and 112.5 mm²; an edge-clipped thorax withheld the ratio. These fixtures are isolated tests, not patient data.
+- Backend calculation/calibration tests passed 17/17; authenticated persistence/review tests passed 2/2; frontend graph tests passed 18/18; `npm run build` passed with the existing bundle-size warning. The environment has no `pytest` module, so the Python tests were run with `unittest`. A test was initially stale about the class-order wording; it was updated and the graph suite passed.
+- No browser run was performed in this task. The actual supplied image was tested through the local preprocessing, checkpoint and segmentation functions, not a live browser session.
+
+Clinical validation is not complete. The official sample images are unlabelled, the 80% rule is an engineering guard only, the DPC output is rejected on those samples and the supplied panel, and no physical values are available for the uncalibrated JPEG. Do not treat these model predictions or FOCUS distributions as approved clinical measurements.
+
+## Independent model validation and diagnostics consolidation (30 November 2026)
+
+Added `backend/validate_fetal_models.py`. It uses the locally supplied FOCUS ZIP/checkpoint and the locally supplied DPC checkpoint and samples; it downloads and trains nothing. It writes per-image FOCUS composites, DPC test-sample tensor previews/masks/overlays, uploaded-image inputs/masks/overlays, technical QC and the complete JSON report to `~/echo-ai-models/model-validation/validation-report.json`.
+
+FOCUS was run on all 50 held-out annotated images using both the supplied `echo_compare.py` inference and the app's text-suppressed input path. Official raw-input means were heart Dice 0.74664 / IoU 0.61277 and thorax Dice 0.82886 / IoU 0.72259. The app input path means were heart Dice 0.74703 / IoU 0.61314 and thorax Dice 0.82925 / IoU 0.72288. Official cardiothoracic-ratio absolute error was 5.161 percentage points (n=50); the app input path was 5.239 points (n=50). The masks differed by a mean 0.096% of heart pixels and 0.323% of thorax pixels across the held-out set, so the two FOCUS preprocessing paths are close on this test set.
+
+On the supplied upload, montage detection selected source panel 2 at `[x=148, y=0, width=143, height=149]`. OCR margin suppression changed 1,690 pixels without changing crop coordinates. FOCUS raw-panel candidate ratio was 19.880%; the text-suppressed same-bounds candidate was 24.597%, a 4.717 percentage-point change. Both predictions touch the panel border, so the app correctly withholds either ratio. This quantifies the effect of preprocessing on this particular source; neither number is a valid clinical measurement.
+
+DPC-MSGATNet loaded the local checkpoint strictly with output `(1, 5, 224, 224)`. The official repository specifies `gray=no`, 224-square nearest-neighbour resizing, RGB ToTensor and channel normalization with mean/SD 0.5, followed by softmax/argmax; Echo AI's logit argmax gives the same class map. The paper defines channels 0–4 as LV, LA, RV, RA and background, respectively. The author's local package has five RGB test JPEGs but no paired labelled masks. Therefore the numeric order and background index are documented, but per-image GT agreement and Dice/IoU cannot be validated on those five samples.
+
+Under the official RGB transform, class 0 covered 85.60%, 85.91%, 90.86%, 86.53% and 90.21% of the respective author sample outputs. On the uploaded image, the official raw input assigned 19,954 of 21,307 restored panel pixels (93.65%) to class 0. The actual `segment_unlabelled()` backend path produced the same label map as the independent validation path after text suppression. Comparing official raw input with the app's cleaned input changed 0.591% of restored pixels. The excessive class-0 region is therefore not caused by the backend's resize, RGB normalization or argmax implementation. Since no author GT masks are available, the remaining cause cannot be distinguished between checkpoint quality/compatibility beyond state-dict shape and generalization to this image; no Dice/IoU or clinical performance claim is made.
+
+The actual upload artifacts include the original Panel 2, text-suppressed same-bounds view, FOCUS and DPC model tensor previews, predicted masks and overlays. A separate anatomy crop was not guessed: the source does not provide a verified active-anatomy boundary, and cutting to an estimated boundary could remove anatomy. The same-bounds margin-text-suppressed input preserves all source coordinates.
+
+`FetalScientificGraphs.jsx` now exposes FOCUS and DPC image/tensor/mask/overlay views and raw technical pixel counts inside one expandable “Model diagnostics” section. `FetalScientificAnalysis.jsx` no longer repeats the same raw pixel-count table under Scientific Measurements. The existing graphs, dataset comparison and clinician review paths were left intact; no new warning text or graph was added.
+
+Verification: validation script `py_compile` passed; FOCUS run covered 50/50 masks and wrote 50 four-view composites; DPC inference ran on all 5/5 author samples and the uploaded image; the uploaded panel's actual backend and independent path labels matched after the same cleanup. Frontend tests passed 21/21. Production build passed; Vite reported the existing >500 kB bundle-size warning. No browser interaction was required for this independent model experiment. Clinical validation remains outstanding.
+
+Author implementation sources consulted: [DPC-MSGATNet test.py](https://github.com/QiaoSiBo/DPC-MSGATNet/blob/main/test.py), [utils.py](https://github.com/QiaoSiBo/DPC-MSGATNet/blob/main/utils.py), [model paper](https://doi.org/10.1007/s40747-023-00968-x).
+
+## Margin-text preprocessing retest (30 November 2026)
+
+This entry supersedes the earlier text-cleanup counts above. The app now removes OCR-detected text only inside dark top/bottom panel margins, without cropping or resizing the source panel. `remove_margin_text` uses the local median of a surrounding ring as the replacement background. Low-confidence OCR regions are treated conservatively: bright tissue is preserved, and only bright character strokes over a dark background are suppressed. The original crop bounds are unchanged, so model masks remain aligned to source coordinates. The bright lower caption inside the scan is intentionally retained because suppressing it would erase ultrasound tissue.
+
+```python
+if confidence < 30:
+    if float(np.mean(box > 72)) > 0.40:
+        continue
+    cleaned[top:bottom, left:right] = np.where(box > local + 30, local, box)
+```
+
+This uses NumPy array masks and local statistics to distinguish bright text strokes from broad bright image content. It addresses the confirmed source of the FOCUS/DPC input contamination: the full panel header was present in the selected crop. It does not alter either model's expected resize, normalization or output decoding.
+
+`compare_panel` and `segment_unlabelled` both send this cleaned, same-coordinate crop into their existing model-specific transforms and return four visual diagnostics: original panel, preprocessed model input, predicted mask and overlay. The FOCUS transform still matches the supplied `echo_compare.py` transform when both are given the same cleaned crop: grayscale, aspect-preserving 128×128 letterbox and [0,1] values. DPC retains RGB, 224×224 nearest-neighbour resizing, per-channel [-1,1] scaling and `torch.inference_mode()` with output `argmax`.
+
+The running frontend was retested on image #4 with Panel 2 selected. It displayed all four diagnostics for both models and reported six detected printed-label regions, 1,690 changed panel pixels, and preserved panel coordinates. The refreshed DPC result still failed the technical mask gates: class 0 covered 93.7% of the panel and a predicted anatomical mask touched the panel boundary. FOCUS also still had a mask touching the panel boundary. Therefore the cardiothoracic ratio and LV/RV and LA/RA comparisons remain withheld. This is the correct result for masks that fail geometric QC; no pixel counts are presented as clinical measurements.
+
+The five author-provided DPC sample JPEGs were rerun with the final preprocessing and configured checkpoint. Each produced `(1, 5, 224, 224)`; class 0 fractions were 85.60%, 85.91%, 90.86%, 86.53% and 90.21%. All five failed the 80% technical sanity limit and touched the input boundary. No OCR margin pixels were changed on those individual sample images. The supplied sample package has no corresponding labelled segmentation masks, so Dice and IoU cannot be calculated. No accuracy score is inferred from the visual output. The class order described in the paper is retained as research metadata, not treated as proof that these predictions are anatomically correct.
+
+Verification after the preprocessing change: focused backend tests passed 16/16 (`test_panel_text_preprocess`, FOCUS comparison/diagnostics, chamber QC and calibration); frontend graph tests passed 18/18; `npm run build` passed with the existing >500 kB chunk warning. The browser visibly showed the refreshed image and current QC messages. Clinical validation remains external and no clinical result is claimed.
+
+## FOCUS higher-resolution training and held-out comparison (30 November 2026)
+
+`backend/fetal_ai/train_focus.py` now supports 384-pixel input (with explicit supported-size choices), paired geometric and ultrasound-style augmentation, optional warm-start from an existing FOCUS checkpoint, and checkpoint provenance. Cardiac and thoracic masks receive the same geometric transform as the image; masks use nearest-neighbour interpolation so class labels are not blended. The existing `BCEWithLogitsLoss` plus soft Dice loss is retained to combine per-pixel classification with region overlap under class imbalance. A history plotting bug was fixed so list-valued Dice metrics are not treated as scalar losses.
+
+```python
+grid = F.affine_grid(theta, image.size(), align_corners=False)
+image = F.grid_sample(image, grid, mode="bilinear", padding_mode="zeros", align_corners=False)
+mask = F.grid_sample(mask, grid, mode="nearest", padding_mode="zeros", align_corners=False)
+```
+
+This applies one sampled affine transform to the image and paired masks. Bilinear interpolation suits image values; nearest-neighbour preserves discrete mask labels. The purpose is to expose the model to small scale and position changes without changing anatomical correspondence.
+
+`backend/compare_focus_models.py` evaluates the author checkpoint, existing FOCUS v2 and the 384-pixel v3 checkpoint on the publisher's fixed validation and held-out test splits. It reports per-image Dice/IoU and cardiothoracic ratio absolute error, using the app's existing mask QC to separately report ratio errors only when both predicted masks pass. No frontend, graphs or quality checks were modified.
+
+On the independent 50-image test split, the author checkpoint scored heart Dice 0.74664 / IoU 0.61277 and thorax Dice 0.82886 / IoU 0.72259; CTR ratio MAE was 5.1612 percentage points. Existing v2 scored 0.89094 / 0.80783 for heart, 0.93485 / 0.88150 for thorax, and 2.2862 percentage points ratio MAE. V3 scored 0.90954 / 0.83627 for heart, 0.94093 / 0.89042 for thorax, and 2.5042 percentage points ratio MAE. Paired bootstrap intervals for v2→v3 were +0.01861 heart Dice [0.00873, 0.03003], +0.02844 heart IoU [0.01329, 0.04572], +0.00607 thorax Dice [-0.00242, 0.01766], +0.00892 thorax IoU [-0.00383, 0.02599], and +0.2181 percentage points CTR MAE [-0.3156, 0.7609]. V3 improves heart segmentation on this test split; the CTR error difference is not conclusive. V3 is selected in `backend/run-fetal-research.sh` as the research FOCUS checkpoint. This is a held-out research comparison, not clinical validation.
+
+On the exact uploaded JPEG, configured app inference produced 2,439 cardiac and 7,436 thoracic pixels, ratio 32.7999% (pixel-area ratio); existing technical QC passed. These are unverified research candidates from an uncalibrated still image, not physical areas or approved clinical results. The upload has no ground-truth segmentation, so its accuracy cannot be computed.
+
+The FOCUS source archive is locally available and its public record states CC-BY-4.0. FH-3K material was investigated, but the official release has no verifiable dataset license, so it was not used for training. FETUS 2026 baseline code is MIT-licensed; that does not license its separately hosted challenge data. Its public code documents mask IDs but does not map them to LV/RV/LA/RA, and no authorized local challenge data was available. Therefore no chamber-specific model was trained or integrated, and no chamber identity was guessed.
+
+Verification: training completed for the 384-pixel FOCUS candidate and its saved history and metrics were evaluated on the official 50-image test split. Focused backend `unittest` tests passed 3/3; Python compilation and `sh -n backend/run-fetal-research.sh` passed. The research backend was restarted with the v3 manifest and listens on `127.0.0.1:8002`; `/openapi.json` returned HTTP 200. The frontend, graphs and existing QC were not changed. External clinical validation and an authorized, chamber-labelled dataset remain outstanding.
+
+### Chamber-training dataset access audit follow-up (30 November 2026)
+
+A second local search of `Downloads`, `echo-ai-models` and this workspace found no FH-3K files, FETUS HDF5 images/labels or verified LV/RV/LA/RA training masks. The only labeled fetal ultrasound dataset present locally is FOCUS, whose masks label the heart and thorax only; it cannot supervise four separate chambers.
+
+The official FETUS challenge site describes 13 anatomical segmentations and 11 biometric parameters and says post-challenge data sharing is planned. The public baseline specifies 512×512 RGB HDF5 images, view IDs, and masks with integer IDs 0–14, but the available baseline documentation does not identify those IDs by chamber. Its MIT license covers the baseline code; it does not establish a license or access grant for the separately provided clinical dataset. No challenge archive is present locally.
+
+FH-3K is reported as 3,360 images across five planes, with a public subset of 50 images and annotation files per plane. The official release page does not provide a dataset license, so the subset was not used. FeEcho4D is an additional possible research source, but its published annotations are for LV cavity and myocardium on radial 4D slices (LV label 127, MYO label 255), not matched LV/RV/LA/RA masks on four-chamber still images. Its site states non-commercial research use. It cannot validly fill the missing chamber labels for this task.
+
+This audit leaves a concrete blocker for chamber model training and independent evaluation: an authorized dataset archive plus a verified mapping from each mask ID to LV, RV, LA and RA, with patient identifiers for a leakage-safe split. Until those are available, creating a trained chamber model, reporting per-class Dice/IoU or chamber-ratio error, or replacing DPC-MSGATNet would require invented labels or unsupported evaluation. No such model was trained, and no chamber model was integrated. Existing FOCUS training and its measured held-out improvement remain complete.
+
+## Reproducible five-class chamber annotation and training pipeline (30 November 2026)
+
+This milestone implements the software needed to collect reviewed four-chamber masks and later train/evaluate a five-class U-Net. It does not create or infer expert labels. FOCUS v2/v3 checkpoints and their previous reports were left in place.
+
+### Annotation and training data
+
+`backend/fetal_ai/chamber_annotations.py` fixes the new mask schema as background 0, LV 1, RV 2, LA 3, RA 4. Named image-coordinate contours are rasterized with NumPy/Pillow; invalid geometry, edge-clipped contours, and overlapping regions are rejected. Exported masks retain a source image reference and class-map version. A FOCUS training annotation is accepted only when its source image bytes exactly match an image inside the locally configured CC BY 4.0 dataset archive.
+
+```python
+labels = rasterize_chamber_contours(contours, source_shape, panel_bounds)
+verify_focus_source(archive_path, source_image_path, source_pixels)
+```
+
+The rasterizer turns reviewed polygons into integer pixel labels, and the source check prevents a similarly named or altered image from being attributed to FOCUS. NumPy arrays keep contours and masks in source-image coordinates. This supports supervised learning without treating unreviewed model output as ground truth. Synthetic tests use explicitly synthetic polygons only.
+
+`backend/fetal_ai/chamber_training.py` provides `ChamberMaskDataset`, paired aspect-preserving image/mask preprocessing, paired geometric and ultrasound-style augmentation, patient-level split validation, cross-entropy plus multiclass Dice loss, and NumPy confusion-matrix/Dice/IoU calculations. Horizontal flips also swap left/right labels. Dataset manifests reject non-FOCUS licensing, unknown mappings, missing patient IDs and non-approved masks.
+
+```python
+probabilities = logits.softmax(dim=1)
+targets = F.one_hot(masks.long(), num_classes=5).permute(0, 3, 1, 2)
+loss = F.cross_entropy(logits, masks.long()) + multiclass_dice_loss(logits, masks)
+```
+
+The softmax and one-hot target let the loss compare five mutually exclusive classes at each pixel. The patient splitter keeps all frames from the same reviewed patient in one partition, which reduces train/test leakage. A 384-pixel default input preserves aspect ratio with letterboxing; the dataset class accepts larger supported sizes when memory allows.
+
+### Training, evaluation, and inference safety
+
+`backend/fetal_ai/train_chambers.py` trains the existing small U-Net implementation with a seeded PyTorch `DataLoader`, saves the best validation checkpoint, training loss plot, patient split file, class mapping and SHA-256 manifest. It always starts with `inference_enabled: false`.
+
+`backend/fetal_ai/evaluate_chambers.py` evaluates only a recorded patient split, saves per-class metrics, confusion matrices and source/mask/prediction overlays, and can compare against the existing DPC research model. The gate permits research inference only after an independent held-out test has at least ten patient groups, the paired-bootstrap lower confidence bound for mean Dice improvement is above zero, and no foreground class falls more than one Dice point behind the baseline. This is a technical deployment gate, not a clinical-accuracy threshold.
+
+```python
+report["inference_eligible"] = bool(
+    args.split == "test"
+    and comparison["patient_count"] >= 10
+    and comparison["ci_95_percent"][0] > 0
+    and all_classes_non_degraded
+)
+```
+
+The evaluation report path saved in the model manifest is relative to the manifest file's directory. This matters when metrics are written to a separate output folder; previously the inference loader could not find such a report and safely refused an otherwise valid manifest. The integration test now trains one CPU epoch on an isolated synthetic fixture, evaluates its held-out split, and checks that the recorded report resolves. Its scores are software-test artifacts, not model-performance results.
+
+`backend/fetal_ai/chamber_segmentation.py` adds a separate loader for the five-class checkpoint. It checks checkpoint hash, class-map provenance and the signed-off independent evaluation report before inference. Its U-Net QC treats class 0 as background; the existing DPC class policy remains separate and unchanged. NumPy computes same-frame ratios only after mask checks, and physical areas are returned only with valid pixel spacing.
+
+```python
+if manifest.get("inference_enabled") is not True or evaluation.get("eligible") is not True:
+    raise ValueError("Chamber checkpoint is disabled until independent test evaluation passes")
+model.load_state_dict(weights, strict=True)
+```
+
+The loader refuses absent or stale files instead of quietly substituting random weights. PyTorch `inference_mode()` is used for prediction to avoid storing gradients during evaluation.
+
+`backend/fetal_ai/routes.py` dispatches to this model only when its manifest is explicitly configured, chooses the correct model-specific reviewer mapping rules, and allows only exact-source FOCUS masks into the CC BY training export. `backend/run-fetal-research.sh` points the annotation/export pathway at the existing local FOCUS archive without changing either installed FOCUS checkpoint.
+
+```python
+if trained_manifest:
+    result = segment_reviewed_chambers(frame, trained_manifest, spacing_xy)
+```
+
+The route passes the selected panel pixels and calibration to the gated model adapter. The startup script exposes the local FOCUS archive path; it does not download or retrain anything.
+
+### Frontend workflow
+
+`frontend/src/components/FetalContours.jsx` supports named chamber contour editing, retrieval and authenticated review through the existing annotation API. `frontend/src/services/workspaceService.js` exposes those existing route calls to the component. `frontend/src/components/FetalScientificAnalysis.jsx` sends eligible chamber candidates to the existing measurement rows/graphs without promoting them to approved clinical values. `FetalScientificGraphs.jsx` displays model source/review status and locks class assignment when mapping is independently verified. `ScientificBarChart.jsx` rescales dimensionless ratios for visibility while preserving their actual ratio values. No new graph or review system was added.
+
+```jsx
+const result = await workspaceService.saveChamberAnnotation(image.id, {
+  region_id: panel?.id,
+  anatomical_view: 'Four-chamber view',
+  contours: namedContours,
+  source_dataset: 'FOCUS',
+  source_license: 'CC-BY-4.0',
+  source_image_id,
+  supersedes: currentAnnotation?.annotation_id || null,
+}, token)
+```
+
+The editor sends named contours with the selected panel and source record to the authenticated API. The backend returns a pending annotation; only the existing reviewer action can approve it for training export. `FetalScientificAnalysis` attaches the segmentation overlay and unverified status to eligible calculated candidates, while the existing graphs consume those candidate records.
+
+### Testing and remaining data dependency
+
+`backend/tests/test_chamber_training_pipeline.py` covers contour rasterization/rejection, exact FOCUS source matching, approved-manifest checks, dataset pairing, DataLoader shapes, patient isolation, finite loss/gradients, resize restoration, metrics, inference gating, training-loss plotting, overlay output, and a one-epoch synthetic train-to-held-out-evaluate integration. `backend/tests/test_fetal_persistence_integration.py` covers the authenticated persistence/review/export path and confirms selected-panel coordinates reach the five-class adapter. `frontend/tests/fetal-scientific-graphs.mjs` checks candidate eligibility and existing graph rendering.
+
+Actual verification on 30 November 2026: backend `unittest discover` passed 47/47, including the isolated CPU train/evaluate integration; frontend graph tests passed 19/19; `npm run build` passed with the existing Vite warning that the minified JavaScript chunk exceeds 500 kB; Python compilation passed. The UI controls were inspected in the running browser, but a complete contour-save-and-refresh browser workflow was not executed against an isolated browser record. API persistence/review/export was exercised using isolated synthetic test records.
+
+No chamber model was trained because the local FOCUS masks identify only heart and thorax, not the four chambers. FH-3K's paper reports a public subset of 50 annotated images per each of five planes, but the author release page does not provide a verifiable dataset license; it was not used. The [official FETUS 2026 baseline](https://github.com/Cola-shao/FETUS-Challenge-ISBI2026) is MIT-licensed code with HDF5 images and integer segmentation masks, but its README says the dataset is separately provided by organizers and the baseline’s view-specific class IDs do not establish a verified LV/RV/LA/RA map. The data require organizer access; no local authorized archive or patient identifiers were found. Therefore no four-chamber class metrics or new inference checkpoint are claimed. Existing FOCUS v3 heart/thorax held-out performance is documented above and remains separate from this chamber pipeline.
+
+## Five anatomical measurement cards
+
+- `measurements.py` and `routes.py` use `np.linalg.norm(points[1] - points[0])` for research pixel distances. With valid DICOM spacing, the coordinate differences are scaled in each direction before measuring. The landmark route checks image bounds, view and calibration.
+- `routes.py` calculates LV/RV and LA/RA from two positive polygon areas on a single panel. `save_measurement_batch(item, rows, authorization)` writes both areas and the ratio together under the current fetus assignment. The dataset retains the research flag so saved pixel measurements can render after reload.
+- `workspaceService.js` sends both contours to the paired endpoint. `FetalContours.jsx` reuses the existing drawing controls, and edits invalidate the old calculation. `FetalLandmarks.jsx` draws the selected endpoints and measurement line for dimensions, valves and vessels.
+- `FetalScientificAnalysis.jsx` gates automated chamber candidates on mask quality and mapping. `FetalScientificGraphs.jsx` and `ScientificBarChart.jsx` reuse the existing charts with the source panel and explicit research units. FOCUS adds `np.percentile(values, [0, 25, 50, 75, 100])` for a median and box plot using the same cohort as its histogram.
+- Backend 49/49, frontend graph tests 22/22, production build passed with the existing bundle size warning. Model training tests use synthetic fixtures. The running API returned nine panels for image 4 and withheld its chamber ratios because class 0 covered 95.8% and a mask touched the panel edge. Full browser annotation and persistence were not verified here. No clinical validation or new automatic landmark model is claimed.
+
+## Live FOCUS v3 routing correction
+
+- `routes.py` now calls `focus_segmentation(frame)` for model inference and uses `focus_reference(bundle)` only for public cohort statistics. Previously the comparison bundle redirected the entire request to its own 128-pixel model. Calibration requires a mask pair that passes QC.
+- `inference.py` uses the manifest content hash and `FOCUS_PREPROCESS_VERSION` as the cache key. The loader verifies the checkpoint checksum before loading weights and exposes the actual input tensor shape. `focus_metrics(path, spec)` checks the evaluation file's checksum and resolution against the manifest before reporting metrics. Tests used the existing research Python environment.
+- `focus_comparison.py` extracts the existing NumPy cohort summary into `focus_reference`, letting the 384-pixel model use the same public distribution independently of the legacy inference implementation.
+- `FetalScientificAnalysis.jsx` reruns outdated FOCUS analysis on the previously selected panel. The browser audit used port 3001 with an isolated copy of the database on 8003.
+- Live browser, Panel 2 of fetal_echo_image.jpeg. Input 384×384, 2,439 heart pixels and 7,436 thorax pixels. Evaluation showed Dice 0.910 and 0.941 and ratio MAE 2.50 percentage points across 50 images. DPC still failed quality checks. All seven graph headings were visible.
+
+## Landmark heatmap training component
+
+`backend/fetal_ai/landmark_training.py` adds `LandmarkDataset` and a small PyTorch U-Net heatmap trainer. It maps reviewed source-image coordinates into an aspect-preserving canvas and uses NumPy Gaussian targets. The named channels can represent ventricular, valve or vessel endpoints. Patient groups are separated using the existing split helper. Missing points do not contribute to the mean squared error. Every manifest entry must have an approved review, and the saved research checkpoint has inference disabled. A three-patient synthetic fixture ran one CPU epoch successfully. Evaluation, expert-label export and inference integration still need implementation before this is a complete pipeline.
+
+`backend/fetal_ai/inference.py` now includes the actual checkpoint SHA-256 in the FOCUS cache key and rejects a key when the checkpoint differs from its manifest. This prevents an old inference cache from being reused if the weights file changes. The live API reported the existing 384×384 v3 output before this change. Focused backend tests passed 6/6 and graph rendering tests passed 22/22. The running backend needs a restart to pick up this cache change.
+
+`backend/fetal_ai/evaluate_landmarks.py` evaluates the stored held-out patient split with PyTorch inference and NumPy Euclidean distance in source-image pixels. It removes letterbox padding before mapping predictions back to source coordinates. A temporary three-patient synthetic fixture completed training and evaluation with one held-out patient and one observation per synthetic landmark. The numerical errors are software-fixture outputs, not model validation. The evaluator does not enable inference. Reviewed landmark export, a validated inference adapter, and browser persistence checks remain open.
+
+The existing Cardiologist review component can export approved landmark labels using its review credential. The endpoint keeps only current, approved calibrated manual distances with a supported view. It orders endpoints by image coordinate and uses view and measurement names as heatmap channel identifiers. The export records a patient group for split isolation. It includes coordinates and a local image reference. Preparing the matching authorised images and combining exports into a training manifest are separate steps. An isolated fixture kept the current approved record and excluded rejected and superseded records. Seven focused backend tests passed.
