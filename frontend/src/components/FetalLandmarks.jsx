@@ -67,11 +67,15 @@ export default function FetalLandmarks({ image, metadata, panel, anatomicalView,
   }
 
   async function saveEvidence() {
-    if (result?.model_version) return predict(true)
     setBusy(true)
     setError('')
     try {
-      const { data } = await workspaceService.measureFetalLandmarks(image.id, points, label, panel?.id, anatomicalView, token, { cardiac_phase: cardiacPhase })
+      const options = { cardiac_phase: cardiacPhase }
+      if (result?.model_version) {
+        options.model_version = result.model_version
+        if (result.checkpoint_sha256) options.checkpoint_sha256 = result.checkpoint_sha256
+      }
+      const { data } = await workspaceService.measureFetalLandmarks(image.id, points, label, panel?.id, anatomicalView, token, options)
       setResult(data)
       onSaved?.()
     } catch (failure) {

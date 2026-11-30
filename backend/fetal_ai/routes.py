@@ -639,6 +639,8 @@ class LandmarkDistance(BaseModel):
     cardiac_phase: Literal['systole', 'diastole', 'unknown'] = 'unknown'
     supersedes: str | None = Field(default=None, pattern=r'^[0-9a-f]{32}$')
     reason: str = Field(default='', max_length=1000)
+    model_version: str | None = None
+    checkpoint_sha256: str | None = None
 
 
 @router.post('/images/{media_id}/landmark-distance')
@@ -713,8 +715,16 @@ def measure_landmarks(media_id: int, landmarks: LandmarkDistance, authorization:
         'research_candidate': unit == 'pixels', 'cardiac_phase': landmarks.cardiac_phase,
         'region_id': landmarks.region_id, 'anatomical_view': landmarks.anatomical_view,
     }
+    reason = landmarks.reason
+    if landmarks.model_version:
+        data['model_version'] = landmarks.model_version
+        if landmarks.checkpoint_sha256:
+            data['checkpoint_sha256'] = landmarks.checkpoint_sha256
+        data['source'] = 'Reviewed-checkpoint landmark prediction; unverified research candidate'
+        data['research_candidate'] = True
+        reason = reason or 'Model-generated candidate'
     if isinstance(authorization, str) and authorization:
-        data = save_measurement_evidence(item, data, authorization, landmarks.supersedes, landmarks.reason)
+        data = save_measurement_evidence(item, data, authorization, landmarks.supersedes, reason)
     return {'success': True, 'data': data}
 
 
@@ -919,6 +929,8 @@ class ChamberContour(BaseModel):
     cardiac_phase: Literal['systole', 'diastole'] | None = None
     supersedes: str | None = Field(default=None, pattern=r'^[0-9a-f]{32}$')
     reason: str = Field(default='', max_length=1000)
+    model_version: str | None = None
+    checkpoint_sha256: str | None = None
 
 
 class ChamberPair(BaseModel):
@@ -1143,11 +1155,24 @@ def predict_landmarks(media_id: int, body: LandmarkPrediction, authorization: st
     conn, item, path = record(media_id)
     conn.close()
     pixels, _ = load_image(path)
+    panels = ((item.get('analysis') or {}).get('montage') or {}).get('regions', [])
+    if len(panels) > 1 and body.region_id is None:
+        raise HTTPException(422, 'Select an anatomical panel before predicting landmarks')
+    left, top = 0, 0
+    infer_pixels = pixels
+    if body.region_id is not None:
+        panel = next((p for p in panels if p['id'] == body.region_id), None)
+        if not panel:
+            raise HTTPException(422, 'Select an anatomical panel and view')
+        left, top, width, height = panel['bounds']
+        infer_pixels = pixels[top:top + height, left:left + width]
     try:
-        prediction = predict_endpoints((normalise(pixels) * 255).astype('uint8'), configured,
+        prediction = predict_endpoints((normalise(infer_pixels) * 255).astype('uint8'), configured,
                                        body.anatomical_view, body.label)
     except (OSError, ValueError, KeyError, RuntimeError) as exc:
         raise HTTPException(422, str(exc)) from exc
+    if left or top:
+        prediction['points'] = [[px + left, py + top] for px, py in prediction['points']]
     # Reuse bounds, panel, view and spatial-calibration checks before calculating.
     request = LandmarkDistance(start=prediction['points'][0], end=prediction['points'][1],
                                label=body.label, region_id=body.region_id,
@@ -1179,6 +1204,11 @@ def export_landmark_labels(media_id: int, authorization: str | None = Header(Non
         result = entry['result']
         review = decisions.get(key, {})
         if key in superseded or review.get('state') != 'approved':
+            continue
+        if (result.get('model_version') or result.get('checkpoint_sha256')
+                or result.get('research_candidate')
+                or entry.get('reason') == 'Model-generated candidate'
+                or result.get('source') != 'Manual landmarks in original image coordinates'):
             continue
         label, view = result.get('name'), result.get('anatomical_view')
         points = result.get('points') or []

@@ -20,15 +20,28 @@ def predict_endpoints(pixels, manifest_path, view, measurement):
     if checksum != spec.get('sha256'):
         raise ValueError('Landmark checkpoint checksum does not match its manifest')
     evaluation = json.loads((path.parent / spec['evaluation']).read_text())
+    min_patients = max(5, int(spec.get('min_patients', 5)))
     if (evaluation.get('sha256') != checksum or evaluation.get('split') != 'test'
-            or evaluation.get('patient_count', 0) < 1):
-        raise ValueError('A matching held-out landmark evaluation is required')
+            or evaluation.get('patient_count', 0) < min_patients):
+        raise ValueError('A matching held-out landmark evaluation with adequate patient count is required')
+    if not evaluation.get('dataset_sha256') or (spec.get('dataset_sha256') and evaluation.get('dataset_sha256') != spec.get('dataset_sha256')):
+        raise ValueError('Landmark evaluation dataset provenance is missing or mismatched')
     names, size = spec['names'], int(spec['size'])
     if evaluation.get('names') != names or evaluation.get('size') != size:
         raise ValueError('Landmark evaluation preprocessing or channel mapping mismatch')
     requested = [f'{view}/{measurement}/endpoint-{i}' for i in (1, 2)]
     if any(name not in names for name in requested):
         raise ValueError('Configured model does not support this view and measurement')
+    per_landmark = evaluation.get('per_landmark') or {}
+    min_count = max(1, int(spec.get('min_landmark_count', 1)))
+    max_error = float(spec.get('max_mean_error', 15.0))
+    for name in requested:
+        metrics = per_landmark.get(name) or {}
+        if metrics.get('count', 0) < min_count:
+            raise ValueError(f'Insufficient held-out evaluation coverage for {name}')
+        mean_error = metrics.get('mean_error')
+        if mean_error is None or mean_error > max_error:
+            raise ValueError(f'Landmark evaluation error exceeds threshold for {name}')
     array = np.asarray(pixels)
     if array.ndim != 2 or not array.size or not np.isfinite(array).all():
         raise ValueError('Expected finite grayscale source pixels')

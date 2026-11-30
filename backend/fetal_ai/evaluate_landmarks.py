@@ -36,7 +36,11 @@ def evaluate(dataset, model_dir):
                 y, x = np.unravel_index(np.argmax(logits[channel, top:top+h, left:left+w]), (h, w))
                 point = np.array([x * width / w, y * height / h])
                 errors[name].append(float(np.linalg.norm(point - np.asarray(sample['landmarks'][name]))))
-    report = {'sha256': hashlib.sha256((output / 'landmark-unet.pt').read_bytes()).hexdigest(), 'names': names, 'size': size, 'split': 'test', 'unit': 'source pixels', 'research_only': True,
+    dataset_file = root / 'dataset.json' if (root / 'dataset.json').exists() else root / 'labels.json'
+    dataset_sha256 = hashlib.sha256(dataset_file.read_bytes()).hexdigest() if dataset_file.exists() else None
+    report = {'sha256': hashlib.sha256((output / 'landmark-unet.pt').read_bytes()).hexdigest(),
+              'dataset_sha256': dataset_sha256,
+              'names': names, 'size': size, 'split': 'test', 'unit': 'source pixels', 'research_only': True,
               'patient_count': len({row['patient_group_id'] for row in samples}),
               'per_landmark': {name: {'count': len(values), 'mean_error': float(np.mean(values)) if values else None}
                                for name, values in errors.items()}}

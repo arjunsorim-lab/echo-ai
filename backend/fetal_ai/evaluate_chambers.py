@@ -111,9 +111,25 @@ def paired_patient_bootstrap(candidate, baseline, patients, *, repeats=2000, see
     }
 
 
-def _dpc_to_training_ids(dpc_labels):
-    """Map only the paper-documented DPC channel names into this annotation schema."""
-    mapping = {0: 1, 1: 3, 2: 2, 3: 4, 4: 0}
+def verify_dpc_class_mapping(checkpoint_path: Path, manifest_path: Path | None) -> dict[int, int]:
+    """Independently verify DPC checkpoint class mapping before using it as a named baseline."""
+    if manifest_path is None or not manifest_path.exists():
+        raise ValueError("DPC checkpoint class mapping must be independently verified via --dpc-mapping-manifest")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not manifest.get("verified_by"):
+        raise ValueError("DPC mapping manifest must include verified_by")
+    checkpoint_sha256 = hashlib.sha256(checkpoint_path.read_bytes()).hexdigest()
+    if manifest.get("checkpoint_sha256") != checkpoint_sha256:
+        raise ValueError("DPC mapping manifest checkpoint_sha256 does not match the checkpoint file")
+    raw_mapping = manifest.get("mapping")
+    if not isinstance(raw_mapping, dict) or set(map(str, raw_mapping.keys())) != {"0", "1", "2", "3", "4"}:
+        raise ValueError("DPC mapping manifest must define an explicit mapping for channels 0..4")
+    return {int(k): int(v) for k, v in raw_mapping.items()}
+
+
+def _dpc_to_training_ids(dpc_labels, mapping=None):
+    """Map only independently verified DPC channel names into this annotation schema."""
+    mapping = mapping or {0: 1, 1: 3, 2: 2, 3: 4, 4: 0}
     output = np.zeros_like(dpc_labels, dtype=np.uint8)
     for old, new in mapping.items():
         output[np.asarray(dpc_labels) == old] = new
@@ -146,7 +162,9 @@ def evaluate(args):
     baseline_masks = []
     baseline_macro = []
     baseline_mapping_verified = False
+    dpc_mapping = None
     if args.baseline_dpc_checkpoint:
+        dpc_mapping = verify_dpc_class_mapping(args.baseline_dpc_checkpoint, getattr(args, "dpc_mapping_manifest", None))
         baseline_mapping_verified = True
         from .chamber_segmentation import segment_unlabelled
 
@@ -168,7 +186,7 @@ def evaluate(args):
             if args.baseline_dpc_checkpoint:
                 image_array = np.asarray(Image.open(source_path).convert("L"))
                 baseline_result = segment_unlabelled(image_array, args.baseline_dpc_checkpoint)
-                baseline_prediction = _dpc_to_training_ids(baseline_result["labels"])
+                baseline_prediction = _dpc_to_training_ids(baseline_result["labels"], dpc_mapping)
                 # Score at the model's training resolution so the paired pixel arrays align.
                 baseline_small = letterbox_labels(baseline_prediction, model_manifest["input_size"])
                 baseline_masks.append(baseline_small)
@@ -263,6 +281,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--split", choices=("validation", "test"), default="test")
     parser.add_argument("--baseline-dpc-checkpoint", type=Path)
+    parser.add_argument("--dpc-mapping-manifest", type=Path)
     parser.add_argument("--device", choices=("auto", "cpu", "mps", "cuda"), default="auto")
     evaluate(parser.parse_args())
 
