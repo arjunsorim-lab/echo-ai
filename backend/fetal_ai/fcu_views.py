@@ -1,6 +1,7 @@
 """Standalone FCU view annotation and research classification. No clinical database access."""
 import argparse
 import csv
+import hashlib
 import io
 import json
 from pathlib import Path, PurePosixPath
@@ -159,16 +160,37 @@ def build_model(pretrained):
     return model
 
 
-def train(manifest, output, epochs, seed, pretrained):
+def train(manifest, output, epochs, seed, pretrained, patience=4):
     import torch
     from torch.utils.data import DataLoader, Dataset
-    from torchvision.models import ResNet18_Weights
+    from .dataset_validation import validate_dataset
+    from .resnet18_inference import PREPROCESSING, prepare_image
 
     splits = make_splits(verified_rows(manifest), seed)
-    if epochs < 1:
-        raise ValueError('At least one training epoch is required')
+    if epochs < 1 or patience < 1:
+        raise ValueError('Epochs and early stopping patience must be positive')
+    provenance_path = manifest.with_name('provenance.json')
+    if not provenance_path.is_file():
+        raise ValueError('A reviewed provenance.json is required before training')
+    provenance = json.loads(provenance_path.read_text())
+    if (not provenance.get('dataset_source') or not provenance.get('license')
+            or not provenance.get('reviewed_by') or provenance.get('scanner_overlays_removed') is not True):
+        raise ValueError('Dataset source, license and reviewer-confirmed removal of scanner overlays are required')
+    errors = validate_dataset(splits, manifest.parent, VIEWS)
+    if errors:
+        raise ValueError('; '.join(errors))
+    fingerprints = set()
+    for row in splits:
+        with Image.open(manifest.parent / row['image_path']) as image:
+            fingerprint = hashlib.sha256(prepare_image(image).numpy().tobytes()).digest()
+        if fingerprint in fingerprints:
+            raise ValueError('Duplicate classifier inputs after preprocessing')
+        fingerprints.add(fingerprint)
+    inventory = sorted((row['image_path'],
+                        hashlib.sha256((manifest.parent / row['image_path']).read_bytes()).hexdigest())
+                       for row in splits)
+    digest = hashlib.sha256(json.dumps([splits, inventory, provenance], sort_keys=True).encode()).hexdigest()
     torch.manual_seed(seed)
-    transform = ResNet18_Weights.DEFAULT.transforms()
 
     class Views(Dataset):
         def __init__(self, split):
@@ -180,7 +202,7 @@ def train(manifest, output, epochs, seed, pretrained):
         def __getitem__(self, index):
             row = self.rows[index]
             with Image.open(manifest.parent / row['image_path']) as image:
-                return transform(image.convert('RGB')), VIEWS.index(row['anatomical_view'])
+                return prepare_image(image), VIEWS.index(row['anatomical_view'])
 
     loaders = {name: DataLoader(Views(name), batch_size=8, shuffle=name == 'train')
                for name in ('train', 'validation', 'test')}
@@ -189,36 +211,67 @@ def train(manifest, output, epochs, seed, pretrained):
     loss_fn = torch.nn.CrossEntropyLoss()
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4)
 
-    def confusion(loader):
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', patience=1)
+
+    def assess(loader):
         model.eval()
         matrix = np.zeros((len(VIEWS), len(VIEWS)), dtype=np.int64)
+        loss_total = 0
         with torch.inference_mode():
             for images, labels in loader:
-                predicted = model(images.to(device)).argmax(dim=1).cpu().numpy()
+                logits = model(images.to(device))
+                loss_total += loss_fn(logits, labels.to(device)).item() * len(labels)
+                predicted = logits.argmax(dim=1).cpu().numpy()
                 np.add.at(matrix, (labels.numpy(), predicted), 1)
-        return matrix
+        return matrix, loss_total / len(loader.dataset)
 
     output.mkdir(parents=True, exist_ok=False)
     best_score = -1
     checkpoint = output / 'resnet18.pt'
-    for _ in range(epochs):
+    history = []
+    stalled = 0
+    for epoch in range(1, epochs + 1):
         model.train()
+        train_loss = 0
         for images, labels in loaders['train']:
             optimizer.zero_grad()
             loss = loss_fn(model(images.to(device)), labels.to(device))
             loss.backward()
             optimizer.step()
-        matrix = confusion(loaders['validation'])
+            train_loss += loss.item() * len(labels)
+        matrix, validation_loss = assess(loaders['validation'])
         score = float(np.mean(matrix.diagonal() / matrix.sum(axis=1)))
+        history.append({'epoch': epoch, 'train_loss': train_loss / len(loaders['train'].dataset),
+                        'validation_loss': validation_loss, 'validation_macro_recall': score,
+                        'validation_accuracy': float(np.trace(matrix) / matrix.sum()),
+                        'learning_rate': optimizer.param_groups[0]['lr']})
+        scheduler.step(validation_loss)
         if score > best_score:
+            stalled = 0
             best_score = score
             torch.save(model.state_dict(), checkpoint)
+        else:
+            stalled += 1
+            if stalled >= patience:
+                break
     model.load_state_dict(torch.load(checkpoint, map_location=device, weights_only=True))
-    matrix = confusion(loaders['test'])
+    matrix, test_loss = assess(loaders['test'])
     report = summarize(matrix)
-    report.update(seed=seed, epochs=epochs, pretrained=pretrained,
-                  selection_metric='validation macro recall', best_validation_macro_recall=best_score)
-    (output / 'evaluation.json').write_text(json.dumps(report, indent=2))
+    checkpoint_hash = hashlib.sha256(checkpoint.read_bytes()).hexdigest()
+    counts = {split: {view: sum(row['split'] == split and row['anatomical_view'] == view
+                               for row in splits) for view in VIEWS} for split in loaders}
+    report.update(seed=seed, epochs=len(history), pretrained=pretrained, split='test',
+                  selection_metric='validation macro recall', best_validation_macro_recall=best_score,
+                  test_loss=test_loss, history=history, class_distribution=counts, provenance=provenance,
+                  dataset_sha256=digest, checkpoint_sha256=checkpoint_hash, preprocessing=PREPROCESSING,
+                  patient_independent=True)
+    payload = json.dumps(report, indent=2).encode()
+    (output / 'evaluation.json').write_bytes(payload)
+    spec = {'task': 'verified-anatomical-view', 'architecture': 'resnet18', 'classes': list(VIEWS),
+            'weights': checkpoint.name, 'sha256': checkpoint_hash, 'dataset_sha256': digest,
+            'preprocessing': PREPROCESSING, 'evaluation': 'evaluation.json',
+            'evaluation_sha256': hashlib.sha256(payload).hexdigest(), 'inference_enabled': False}
+    (output / 'manifest.json').write_text(json.dumps(spec, indent=2))
     (output / 'splits.json').write_text(json.dumps(splits, indent=2))
 
 
@@ -252,6 +305,7 @@ def main():
     fit.add_argument('manifest', type=Path)
     fit.add_argument('output', type=Path)
     fit.add_argument('--epochs', type=int, default=10)
+    fit.add_argument('--patience', type=int, default=4)
     fit.add_argument('--seed', type=int, default=2026)
     fit.add_argument('--pretrained', action='store_true', help='Use torchvision ImageNet weights')
     args = cli.parse_args()
@@ -261,7 +315,7 @@ def main():
         review(args.root, args.sample)
     else:
         try:
-            train(args.manifest, args.output, args.epochs, args.seed, args.pretrained)
+            train(args.manifest, args.output, args.epochs, args.seed, args.pretrained, args.patience)
         except ValueError as exc:
             cli.error(str(exc))
 

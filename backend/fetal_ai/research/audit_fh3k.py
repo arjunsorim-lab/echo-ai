@@ -3,7 +3,7 @@ import argparse, hashlib, json
 from collections import Counter, defaultdict
 from pathlib import Path
 from PIL import Image
-import numpy as np
+from fetal_ai.dataset_validation import pixel_digest
 
 def audit(root):
     labels=defaultdict(list); images=defaultdict(list); classes={}
@@ -16,8 +16,7 @@ def audit(root):
         classes[d.name]=dict(c)
     for p in sorted((root/'images').rglob('*.png')):
         with Image.open(p) as im:
-            a=np.asarray(im.convert('L'))
-        h=hashlib.sha256(str(a.shape).encode()+a.tobytes()).hexdigest()
+            h=pixel_digest(im)
         images[h].append(p)
     conflict=Counter('|'.join(sorted({p.parent.name for p in v})) for v in images.values() if len({p.parent for p in v})>1)
     return {'source':'https://github.com/1024Strawberries/FH-3K/releases/tag/FH-3K-V1',

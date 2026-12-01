@@ -381,6 +381,36 @@ class PersistenceIntegrationTests(unittest.TestCase):
                     and row['cardiac_phase'] == 'diastole']
                 self.assertEqual(len(saved_chamber_pair), 3)
                 self.assertTrue(all(row['unit'] in {'mm²', 'ratio'} for row in saved_chamber_pair))
+                atria = await client.post(base + '/chamber-area-comparison', headers=auth,
+                                         json={**chamber_pair, 'pair': 'atria'})
+                self.assertEqual(atria.status_code, 200, atria.text)
+                self.assertEqual(atria.json()['data']['ratio_name'], 'LA/RA area ratio')
+                self.assertEqual(atria.json()['data']['ratio'], 0.5)
+                from fetal_ai.montage import LANDMARK_VIEWS
+                fixture_ids = set()
+                for label, views in LANDMARK_VIEWS.items():
+                    if label == 'Cardiac axis angle':
+                        continue
+                    calipers = {'start': [10, 10], 'end': [16, 18], 'label': label,
+                                'region_id': 1, 'anatomical_view': sorted(views)[0],
+                                'cardiac_phase': 'diastole'}
+                    measured = await client.post(base + '/landmark-distance', headers=auth, json=calipers)
+                    self.assertEqual(measured.status_code, 200, measured.text)
+                    row = measured.json()['data']
+                    self.assertEqual((row['value'], row['unit']), (5, 'mm'))
+                    mid = row['measurement_id']
+                    fixture_ids.add(mid)
+                    approved = await client.post(base + f'/measurements/{mid}/review', headers=auth,
+                                                 json={'state': 'approved', 'reason': 'Synthetic QA only'})
+                    self.assertEqual(approved.status_code, 200, approved.text)
+                refreshed = (await client.get(base + '/scientific-dataset')).json()['data']
+                confirmed = {row['measurement_id']: row for row in refreshed if row['verification_status'] == 'approved'}
+                self.assertTrue(fixture_ids <= confirmed.keys())
+                self.assertTrue(all(confirmed[mid]['annotation_coordinates'] == [[10, 10], [16, 18]]
+                                    for mid in fixture_ids))
+                exported = await client.get(base + '/scientific-dataset?format=csv')
+                exported_ids = {row['measurement_id'] for row in csv.DictReader(io.StringIO(exported.text))}
+                self.assertTrue(fixture_ids <= exported_ids)
                 await assign('B')
                 self.assertEqual((await client.get(base + '/measurements/review-history', headers=auth)).json()['data']['measurements'], [])
                 self.assertEqual((await client.get(base + '/panels/reviews', headers=auth)).json()['data'], [])
@@ -393,7 +423,7 @@ class PersistenceIntegrationTests(unittest.TestCase):
                 forbidden = await client.post(base + f'/measurements/{revised}/review', headers=auth, json={'state': 'approved', 'reason': 'wrong fetus'})
                 self.assertEqual(forbidden.status_code, 404)
                 await assign('A')
-                self.assertEqual(len((await client.get(base + '/measurements/review-history', headers=auth)).json()['data']['measurements']), 11)
+                self.assertEqual(len((await client.get(base + '/measurements/review-history', headers=auth)).json()['data']['measurements']), 14 + len(fixture_ids))
 
         with patch.dict('os.environ', {'ECHO_FETAL_REVIEWERS': json.dumps(reviewers)}), \
              patch('fetal_ai.routes.record', return_value=(Connection(), item, '')), \

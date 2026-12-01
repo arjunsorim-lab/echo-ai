@@ -1,3 +1,4 @@
+import FetalModelEvaluation from './FetalModelEvaluation'
 import FetalScientificGraphs from './FetalScientificGraphs'
 import FetalSpectralTrace from './FetalSpectralTrace'
 import FetalDicomCine from './FetalDicomCine'
@@ -55,9 +56,11 @@ export default function FetalScientificAnalysis({ assets, patientId, visitId, vi
     return () => { active = false }
   }, [assets, patientId, visitId, isFetal])
   useEffect(() => {
+    segmentationRequest.current += 1
     setReviewedHistory(null)
     setDataset([]); setDatasetError('')
     if (!selected) {
+      setBusy(false)
       setAnalysis(null); setMeasurements([]); setCineMeasurements([]); setDopplerTrace(null); setContourResult(null)
       return
     }
@@ -72,13 +75,12 @@ export default function FetalScientificAnalysis({ assets, patientId, visitId, vi
         setPanelId(String(savedChamber.region_id))
         setPanelViews((current) => ({ ...current, [savedChamber.region_id]: 'Four-chamber view' }))
       }
-      const labelled = (montage?.regions || []).filter((region) => region.view === 'Four-chamber view')
       if (montage?.focus?.status === 'Outdated inference') {
-        const fresh = await workspaceService.analyseFetalImage(selected, true, montage.focus.region_id ?? undefined)
+        const singleFrame = montage.focus.region_id == null
+          && result.data.classification?.manual_view === 'Four-chamber view'
+          && (montage.regions?.length ?? 0) <= 1
+        const fresh = await workspaceService.analyseFetalImage(selected, singleFrame)
         if (active) setAnalysis(fresh.data)
-      } else if (!montage?.chamber_segmentation && labelled.length === 1) {
-        const segmented = await workspaceService.analyseFetalImage(selected, true, labelled[0].id)
-        if (active) setAnalysis(segmented.data)
       }
     }).catch((err) => { if (active) setError(err.response?.data?.detail || 'Could not process this image.') }).finally(() => { if (active) setBusy(false) })
     return () => { active = false }
@@ -257,11 +259,17 @@ export default function FetalScientificAnalysis({ assets, patientId, visitId, vi
       {image && analysis?.image_id === image.id && (regions.length <= 1 || (selectedPanel && panelViews[panelId] === 'Four-chamber view')) && <div id="chamber-contours"><FetalContours key={`contours-${image.id}-${panelId}-${panelViews[panelId] || ''}`} image={image} metadata={analysis.metadata} panel={selectedPanel || (regions.length === 1 ? regions[0] : null)} anatomicalView={panelViews[panelId] || classifications[image.id] || ''} onMeasurement={addMeasurement} onSaved={() => setDatasetRevision((value) => value + 1)} onResult={setContourResult} onInvalidate={(name) => { if (!name || name === 'heart area' || name === 'thorax area') { setContourResult(null); setMeasurements((current) => current.filter((item) => !['Cardiac area', 'Thoracic area', 'Cardiothoracic area ratio'].includes(item.name))) } else setMeasurements((current) => current.filter((item) => item.name !== name)) }} /></div>}
       {image && ['Run analysis again', ...(classifications[image.id] === 'Four-chamber view' && regions.length <= 1 ? ['Segment this single four-chamber frame'] : [])].map((label, index) =>
         <button key={label} className="secondary-button" disabled={busy} type="button" onClick={async () => {
+          const request = ++segmentationRequest.current
           setBusy(true)
           setError('')
-          try { setAnalysis((await workspaceService.analyseFetalImage(image.id, index === 1)).data) }
-          catch (failure) { setError(failure.response?.data?.detail || 'Analysis failed.') }
-          finally { setBusy(false) }
+          try {
+            const result = await workspaceService.analyseFetalImage(image.id, index === 1)
+            if (segmentationRequest.current === request) setAnalysis(result.data)
+          } catch (failure) {
+            if (segmentationRequest.current === request) setError(failure.response?.data?.detail || 'Analysis failed.')
+          } finally {
+            if (segmentationRequest.current === request) setBusy(false)
+          }
         }}>{label}</button>)}
       {analysis?.montage?.focus && !analysis.montage.focus.overlay && <p role="status" className="text-sm">FOCUS segmentation · {analysis.montage.focus.status}</p>}
       {analysis?.montage?.focus?.overlay && <p role="status" className="text-sm text-amber-800">FOCUS U-Net research mask · {analysis.montage.focus.measurement_units}. Confirm the selected region and mask with a clinician; these measurements are not calibrated clinical values.{analysis.montage.focus.mask_relationship === 'not contained' ? ' The cardiac mask extends outside the thoracic mask, so the area ratio is withheld.' : ''}</p>}
@@ -277,12 +285,13 @@ export default function FetalScientificAnalysis({ assets, patientId, visitId, vi
           : null
         const label = reviewed?.view || region.view || prediction?.[0] || 'View unavailable'
         const source = reviewed ? 'Clinician-reviewed label' : region.view ? 'Source label OCR · unverified' : prediction ? 'AI prediction · unverified' : 'No readable label or model prediction'
-        return <div key={region.id} className="rounded border p-2"><p className="mb-2 text-center text-sm font-semibold">{region.id}. {label}</p><img src={region.preview} alt={`Source image panel ${region.id}`} className="h-40 w-full bg-black object-contain"/><p className="mt-2 text-xs">{source}</p>{region.ocr_text && <details className="text-sm"><summary>Source text detected in panel</summary><p className="whitespace-pre-wrap">{region.ocr_text}</p></details>}{prediction && <details className="text-sm"><summary>AI predictions · FetalCLIP research scores</summary><p>Model scores require review and are not clinical conclusions.</p>{Object.entries(region.classification.scores).sort((a,b) => b[1]-a[1]).map(([name, score]) => <p key={name}>{name}: {score.toFixed(3)}</p>)}</details>}{region.segmentation?.mask && <p className="text-sm">FOCUS candidate mask · unreviewed; excluded from anatomical measurements.</p>}<button type="button" className="secondary-button mt-2" disabled={busy || !image} onClick={() => segmentRegion(region.id)}>Confirm region as a single four-chamber frame and segment</button></div>
+        return <div key={region.id} className="rounded border p-2"><p className="mb-2 text-center text-sm font-semibold">{region.id}. {label}</p><img src={region.preview} alt={`Source image panel ${region.id}`} className="h-40 w-full bg-black object-contain"/><p className="mt-2 text-xs">{source}</p>{region.ocr_text && <details className="text-sm"><summary>Source text detected in panel</summary><p className="whitespace-pre-wrap">{region.ocr_text}</p></details>}{prediction && <details className="text-sm"><summary>AI predictions · {region.classification?.model || 'FetalCLIP'} research scores</summary><p>Model scores require review and are not clinical conclusions.</p>{Object.entries(region.classification.scores).sort((a,b) => b[1]-a[1]).map(([name, score]) => <p key={name}>{name}: {score.toFixed(3)}</p>)}</details>}{region.segmentation?.mask && <p className="text-sm">FOCUS candidate mask · unreviewed; excluded from anatomical measurements.</p>}<button type="button" className="secondary-button mt-2" disabled={busy || !image} onClick={() => segmentRegion(region.id)}>Confirm region as a single four-chamber frame and segment</button></div>
       })}</div></Section>}
       {anatomicalMeasurements.length > 0 && <Section title="Cardiac Anatomy">{anatomicalMeasurements.map((item) => <p key={item.name} className="text-sm">{item.name}: {item.value.toFixed(2)} {item.unit} · {item.source || 'manual annotation'} · {item.verified ? 'reviewed' : 'unverified; clinician verification required'}</p>)}</Section>}
       {developmentMeasurements.length > 0 && <Section title="Cardiac Development"><p className="text-sm">Calibrated dimensions: {developmentMeasurements.map((item) => `${item.name} ${item.value.toFixed(2)} mm (${item.source || 'manual annotation'}, unverified)`).join('; ')}. No clinician-approved gestational reference is configured, so no Z-score or development category is reported.</p></Section>}
       {(cineMeasurements.length > 0 || analysis?.metadata?.cine) && <Section title="Cardiac Function">{cineMeasurements.length ? cineMeasurements.map((item) => <p key={item.name} className="text-sm">{item.name}: {item.value.toFixed(1)} {item.unit} · {item.source} · unverified; clinician verification required</p>) : <p className="text-sm text-slate-600">DICOM cine: {analysis.metadata.cine.frame_count} frames{analysis.metadata.cine.timing_source ? `, timed by ${analysis.metadata.cine.timing_source}` : ', no usable timestamps'}. Mark beats or measured dimensions at cardiac phases to calculate.</p>}</Section>}
       {(dopplerTrace || analysis?.metadata?.doppler_types?.length > 0) && <Section title="Blood Circulation">{dopplerTrace ? <><p className="text-sm">Doppler data: {analysis.metadata.doppler_types?.join(', ') || 'calibrated spectral region'} · source: {dopplerTrace.source} · unverified.</p><p className="text-sm">Peak sampled velocity: {dopplerTrace.peak_sampled_velocity.toFixed(2)} cm/s · terminal velocity: {dopplerTrace.terminal_sample_velocity.toFixed(2)} cm/s · mean envelope velocity: {dopplerTrace.mean_sampled_envelope_velocity.toFixed(2)} cm/s.</p></> : <p className="text-sm text-slate-600">DICOM Doppler data: {analysis.metadata.doppler_types.join(', ')}. Trace a calibrated waveform to calculate flow velocities.</p>}</Section>}
+      <FetalModelEvaluation />
       <Section title="Scientific Measurements">
         {image && <p className="mb-2 text-sm text-slate-600">Load saved evidence in <a className="text-teal-700 underline" href="#fetal-measurement-review">Cardiologist review</a> to see individual decisions here.</p>}
         {image && <p className="mb-2 text-sm"><a className="text-teal-700 underline" href={workspaceService.fetalDatasetCsv(image.id)}>Export saved analysis measurements as CSV</a> · Current unsaved annotations are not included.</p>}
@@ -305,7 +314,15 @@ export default function FetalScientificAnalysis({ assets, patientId, visitId, vi
         }} records={[...automaticLandmarks, 
           ...dataset.filter((row) => row.measurement_id).map((row) => ({ ...row, decision: row.verification_status === 'rejected' ? { state: 'rejected' } : undefined })), ...focusCandidates,
           ...measurements.filter((candidate) => !dataset.some((saved) => saved.measurement_id &&
-            saved.name === candidate.name && saved.value === candidate.value && saved.unit === candidate.unit
+            (candidate.measurement_id
+              ? saved.measurement_id === candidate.measurement_id
+              : saved.name === candidate.name && saved.value === candidate.value && saved.unit === candidate.unit
+                && String(saved.image_id) === String(candidate.image_id)
+                && (saved.panel_id ?? null) === (candidate.region_id ?? null)
+                && (saved.frame_id ?? null) === (candidate.frame_id ?? null)
+                && (saved.cardiac_phase ?? null) === (candidate.cardiac_phase ?? null)
+                && saved.source === candidate.source
+                && JSON.stringify(saved.annotation_coordinates) === JSON.stringify(candidate.points || candidate.contours || null))
           )),
           ...chamberCandidates,
         ]} />

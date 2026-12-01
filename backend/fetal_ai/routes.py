@@ -2003,3 +2003,10 @@ def list_reference_equations():
         {'id': key, **{field: spec.get(field) for field in ('source', 'version', 'population', 'units', 'input_ranges')}}
         for key, spec in entries.items() if spec.get('approved_by')
     ]}
+
+
+@router.get('/research/model-evaluation')
+def research_model_evaluation():
+    from .research_status import model_evaluation
+
+    return model_evaluation()

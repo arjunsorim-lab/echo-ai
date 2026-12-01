@@ -4,7 +4,7 @@ import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { createServer } from 'vite'
 
-const server = await createServer({ configFile: './vite.config.js', server: { middlewareMode: true }, appType: 'custom' })
+const server = await createServer({ configFile: './vite.config.js', server: { middlewareMode: true, hmr: false, ws: false }, appType: 'custom' })
 const { default: Graphs, graphDefinitions } = await server.ssrLoadModule('/src/components/FetalScientificGraphs.jsx')
 after(() => server.close())
 

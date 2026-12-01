@@ -40,6 +40,13 @@ def load_model(manifest_path):
 
 
 def infer_region(pixels, kind):
+    anatomical = os.environ.get('ECHO_FETAL_RESNET18_MANIFEST') if kind == 'classifier' else None
+    if anatomical:
+        try:
+            from .resnet18_inference import predict_view
+            return predict_view(pixels, anatomical)
+        except (OSError, ValueError, TypeError, ImportError, RuntimeError, KeyError) as exc:
+            return failure(kind, exc)
     manifest = os.environ.get(f'ECHO_FETAL_{kind.upper()}_MANIFEST')
     fetalclip = os.environ.get('ECHO_FETAL_CLIP_MANIFEST') if kind == 'classifier' else None
     model_path = os.environ.get('FETALCLIP_MODEL_PATH')
