@@ -211,6 +211,28 @@ def panel_text(crop):
     return '\n'.join(t for t in (text, full) if t) if (text is not None or full is not None) else None, match_label(full)
 
 
+LANDMARK_VIEWS = {
+    'Left ventricular dimension': {'Four-chamber view'},
+    'Right ventricular dimension': {'Four-chamber view'},
+    'Left ventricular length': {'Four-chamber view'},
+    'Right ventricular length': {'Four-chamber view'},
+    'Left atrial dimension': {'Four-chamber view'},
+    'Right atrial dimension': {'Four-chamber view'},
+    'Mitral annulus': {'Four-chamber view'},
+    'Tricuspid annulus': {'Four-chamber view'},
+    'Aortic valve diameter': {'Five-chamber view', 'Left ventricular outflow tract (LVOT)'},
+    'Pulmonary valve diameter': {'Right ventricular outflow tract (RVOT)', 'Short-axis views', 'Three-vessel view'},
+    'Aortic diameter': {'Three-vessel view', 'Three-vessel-and-trachea view (3VT)', 'Aortic arch'},
+    'Pulmonary artery diameter': {'Three-vessel view', 'Three-vessel-and-trachea view (3VT)', 'Right ventricular outflow tract (RVOT)', 'Short-axis views'},
+    'Superior vena cava diameter': {'Three-vessel-and-trachea view (3VT)', 'Bicaval view (SVC and IVC)', 'Systemic veins', 'Venae cavae'},
+    'Aortic isthmus diameter': {'Aortic arch'},
+    'Ductal arch diameter': {'Ductal arch'},
+}
+
+def supported_landmarks(view):
+    return [name for name, views in LANDMARK_VIEWS.items() if view in views]
+
+
 def analyse_montage(pixels):
     image = (normalise(pixels) * 255).astype(np.uint8)
     grid_boxes = detect_grid_regions(pixels)
@@ -239,6 +261,7 @@ def analyse_montage(pixels):
             'bounds': [int(x), int(y), int(w), int(h)],
             'preview': 'data:image/png;base64,' + base64.b64encode(encode_png(crop)).decode(),
             'view': matched,
+            'supported_landmarks': supported_landmarks(matched),
             'method': 'OCR label' if matched else 'Uncertain',
             'ocr_text': text,
             'verified': False,

@@ -190,19 +190,25 @@ export default function FetalScientificGraphs({ image, axis, records, regions = 
         if (!groups.has(key)) groups.set(key, [])
         groups.get(key).push(row)
       })
-      const comparisonPanel = regions.find(({ id }) => id === chamberSegmentation?.region_id) || panel
+      const segmentationMatchesImage = Boolean(image && chamberSegmentation && String(chamberSegmentation.image_id) === String(image.id))
+      const segmentationMatchesPanel = segmentationMatchesImage && (panel
+        ? String(panel.id) === String(chamberSegmentation.region_id)
+        : regions.length <= 1 && chamberSegmentation.region_id == null)
+      const comparisonPanel = (segmentationMatchesPanel ? regions.find(({ id }) => String(id) === String(chamberSegmentation?.region_id)) : null) || panel
       const chamberPair = definition.id === 'ventricular-area'
         ? ['Left ventricle', 'Right ventricle']
         : definition.id === 'atrial-area' ? ['Left atrium', 'Right atrium'] : null
+      const chamberMappingConfirmed = chamberSegmentation?.review_action === 'identify'
+        || (chamberSegmentation?.mapping_locked === true && chamberSegmentation?.mapping_verified === true)
       return <div key={definition.id} className="rounded-lg border border-slate-200 p-4">
         <h4 className="font-semibold">{definition.title}</h4>
         {['ventricular-area', 'atrial-area'].includes(definition.id) && image && <div className="mt-2 text-sm">
           <div className="grid gap-3 sm:grid-cols-2">
-            <figure><img src={chamberSegmentation?.diagnostics?.original_panel || comparisonPanel?.preview || image.url} alt={`Original ${comparisonPanel?.id || chamberSegmentation?.region_id ? `panel ${comparisonPanel?.id || chamberSegmentation.region_id}` : 'four-chamber'} ultrasound`} className="max-h-56 w-full bg-black object-contain"/><figcaption className="mt-1 text-xs text-slate-600">Original source panel · {chamberSegmentation?.region_id ? `Panel ${chamberSegmentation.region_id}` : anatomicalView || 'view not confirmed'}</figcaption></figure>
-            <figure>{chamberSegmentation?.overlay ? <img src={chamberSegmentation.overlay} alt="Unverified chamber segmentation overlay" className="max-h-56 w-full bg-black object-contain"/> : <div className="flex min-h-32 items-center justify-center bg-slate-100 p-3 text-xs text-slate-600">No chamber model overlay is available for this panel.</div>}<figcaption className="mt-1 text-xs text-slate-600">{chamberSegmentation?.model_name || 'Automatic mask'} · {chamberSegmentation?.measurement_status || 'not run'}</figcaption></figure>
+            <figure><img src={segmentationMatchesPanel && chamberSegmentation?.diagnostics?.original_panel || comparisonPanel?.preview || image.url} alt={`Original ${comparisonPanel?.id ? `panel ${comparisonPanel.id}` : anatomicalView || 'four-chamber'} ultrasound`} className="max-h-56 w-full bg-black object-contain"/><figcaption className="mt-1 text-xs text-slate-600">Original source panel · {comparisonPanel?.id ? `Panel ${comparisonPanel.id}` : anatomicalView || 'view not confirmed'}</figcaption></figure>
+            <figure>{segmentationMatchesPanel && chamberMappingConfirmed && chamberSegmentation?.pair_overlays?.[definition.id] && chamberSegmentation?.quality_control?.measurements_eligible && chamberSegmentation?.review_action !== 'reject' ? <img src={chamberSegmentation.pair_overlays[definition.id]} alt={`${chamberPair[0]} and ${chamberPair[1]} segmentation overlay`} className="max-h-56 w-full bg-black object-contain"/> : <div className="flex min-h-32 items-center justify-center bg-slate-100 p-3 text-xs text-slate-600">No valid pair-specific overlay is available for this panel.</div>}<figcaption className="mt-1 text-xs text-slate-600">{chamberPair.join(' / ')} · {segmentationMatchesPanel ? chamberSegmentation?.model_name || 'Automatic mask' : 'No current panel result'} · {segmentationMatchesPanel ? chamberSegmentation?.measurement_status || 'not run' : 'not run'}</figcaption></figure>
           </div>
-          {chamberSegmentation?.quality_control?.flags?.map((flag) => <p role="status" key={flag} className="mt-2 text-sm text-amber-800">Automatic mask withheld: {flag}</p>)}
-          {chamberSegmentation?.quality_control?.measurements_eligible && !chamberSegmentation?.area_ratios?.[chamberPair[0] === 'Left ventricle' ? 'LV/RV area ratio' : 'LA/RA area ratio'] && <p className="mt-2 text-sm text-amber-800">This mask still needs an authenticated class mapping review before the model can assign chamber measurements.</p>}
+          {segmentationMatchesPanel && chamberSegmentation?.quality_control?.flags?.map((flag) => <p role="status" key={flag} className="mt-2 text-sm text-amber-800">Automatic mask withheld: {flag}</p>)}
+          {segmentationMatchesPanel && chamberSegmentation?.quality_control?.measurements_eligible && chamberSegmentation?.review_action === 'identify' && !chamberSegmentation?.area_ratios?.[chamberPair[0] === 'Left ventricle' ? 'LV/RV area ratio' : 'LA/RA area ratio'] && <p className="mt-2 text-sm text-amber-800">This mask still needs an authenticated class mapping review before the model can assign chamber measurements.</p>}
           {regions.length > 1 && !comparisonPanel && <p className="mt-2"><a className="text-teal-700 underline" href="#measure-panel">Select the source-labelled four-chamber panel above.</a></p>}
           <p className="mt-2">Automatic areas appear only after the model mask passes quality checks and its chamber mapping is confirmed. The paired contour tool below calculates both areas and their same-frame ratio now.</p>
           {contourReady && metadata && <FetalContours key={`pair-${image.id}-${definition.id}-${panel?.id || 'single'}`} image={image} metadata={metadata} panel={panel} anatomicalView="Four-chamber view" chamberPair={chamberPair} pairTitle={`Measure ${chamberPair[0]} and ${chamberPair[1]}`} onMeasurement={onMeasurement} onSaved={onSaved} onInvalidate={onInvalidate} />}

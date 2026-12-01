@@ -26,6 +26,40 @@ REVIEWED_CLASS_MAPPING = {
 }
 
 
+def chamber_pair_overlay(pixels, labels, anatomical_channels, pair):
+    """Render only the two named chamber classes using the model's own mapping."""
+    import base64
+    from io import BytesIO
+
+    image = np.asarray(Image.fromarray(np.asarray(pixels, dtype=np.uint8)).convert('RGB')).copy()
+    label_map = np.asarray(labels)
+    if label_map.shape != image.shape[:2] or label_map.ndim != 2:
+        raise ValueError('Image and chamber labels must use the same original coordinates')
+    if not np.issubdtype(label_map.dtype, np.integer) or not np.isfinite(label_map).all():
+        raise ValueError('Expected a finite integer segmentation label map')
+    index_to_name = {int(index): str(name) for index, name in anatomical_channels.items()}
+    if len(index_to_name) != len(anatomical_channels):
+        raise ValueError('Anatomical mapping contains duplicate class IDs')
+    pair_names = {
+        'ventricular-area': ('Left ventricle', 'Right ventricle'),
+        'atrial-area': ('Left atrium', 'Right atrium'),
+    }.get(pair)
+    if not pair_names:
+        raise ValueError('Unsupported chamber comparison pair')
+    wanted = {index for index, name in index_to_name.items() if name in pair_names}
+    if len(wanted) != 2 or not set(np.unique(label_map)).issubset(set(index_to_name)):
+        raise ValueError('Model class mapping does not identify this chamber pair')
+    colors = {'Left ventricle': (90, 170, 255), 'Right ventricle': (250, 210, 70),
+              'Left atrium': (100, 230, 160), 'Right atrium': (255, 90, 90)}
+    for index in wanted:
+        mask = label_map == index
+        color = np.asarray(colors[index_to_name[index]], dtype=np.float32)
+        image[mask] = (image[mask].astype(np.float32) * .45 + color * .55).astype(np.uint8)
+    output = BytesIO()
+    Image.fromarray(image).save(output, format='PNG')
+    return 'data:image/png;base64,' + base64.b64encode(output.getvalue()).decode('ascii')
+
+
 def assess_prediction_quality(labels):
     """Apply technical mask checks before allowing chamber measurements."""
     labels = np.asarray(labels)

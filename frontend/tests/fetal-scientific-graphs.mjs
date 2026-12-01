@@ -9,7 +9,7 @@ const { default: Graphs, graphDefinitions } = await server.ssrLoadModule('/src/c
 after(() => server.close())
 
 // These records exist only in this test process and are never sent to the app.
-const source = { url: '/synthetic-ultrasound.png', name: 'synthetic image' }
+const source = { id: 4, url: '/synthetic-ultrasound.png', name: 'synthetic image' }
 const makeRecord = (name, unit, index) => ({
   measurement_id: `synthetic-${index}`, name, unit, value: 12 + index,
   image_id: 'synthetic-image', calibration: { mm_per_pixel_xy: [0.1, 0.1] },
@@ -154,6 +154,32 @@ test('DPC chamber area ratios populate comparison graphs only with valid same-fr
   assert.equal((html.match(/aria-label="LA and RA area comparison, ratio"/g) || []).length, 1)
   assert.match(html, /DPC-MSGATNet same-frame area ratio/)
   assert.match(html, /unverified/i)
+})
+
+test('ventricular and atrial cards use distinct pair overlays and reject stale image masks', () => {
+  const segmentation = { image_id: 4, region_id: 2, quality_control: { measurements_eligible: true },
+    review_action: 'identify',
+    pair_overlays: { 'ventricular-area': '/ventricles.png', 'atrial-area': '/atria.png' },
+    measurement_status: 'Research candidate', model_name: 'Test model' }
+  const panel = { id: 2, bounds: [0,0,100,100], preview: '/panel2.png' }
+  const html = renderToStaticMarkup(React.createElement(Graphs, { image: source, panel, regions: [panel],
+    contourReady: true, anatomicalView: 'Four-chamber view', chamberSegmentation: segmentation, records: [] }))
+  assert.match(html, /src="\/ventricles\.png" alt="Left ventricle and Right ventricle segmentation overlay"/)
+  assert.match(html, /src="\/atria\.png" alt="Left atrium and Right atrium segmentation overlay"/)
+  const stale = renderToStaticMarkup(React.createElement(Graphs, { image: { ...source, id: 99 }, panel, regions: [panel],
+    chamberSegmentation: segmentation, records: [] }))
+  assert.match(stale, /No valid pair-specific overlay is available/)
+  assert.doesNotMatch(stale, /alt="Left ventricle and Right ventricle segmentation overlay"/)
+  assert.doesNotMatch(stale, /alt="Left atrium and Right atrium segmentation overlay"/)
+  const stalePanel = renderToStaticMarkup(React.createElement(Graphs, { image: source,
+    panel: { id: 3, preview: '/panel3.png' }, regions: [{ id: 2 }, { id: 3 }],
+    chamberSegmentation: segmentation, records: [] }))
+  assert.doesNotMatch(stalePanel, /src="\/ventricles\.png"/)
+  assert.doesNotMatch(stalePanel, /src="\/atria\.png"/)
+  const unreviewed = renderToStaticMarkup(React.createElement(Graphs, { image: source, panel,
+    regions: [panel], chamberSegmentation: { ...segmentation, review_action: undefined }, records: [] }))
+  assert.doesNotMatch(unreviewed, /src="\/ventricles\.png"/)
+  assert.doesNotMatch(unreviewed, /src="\/atria\.png"/)
 })
 
 test('quality-flagged model ratios never appear as comparison bars', () => {

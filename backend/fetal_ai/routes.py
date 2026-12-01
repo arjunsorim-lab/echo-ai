@@ -9,27 +9,11 @@ from .image_processing import load_image
 router = APIRouter(prefix='/api/fetal-ai', tags=['fetal research'])
 VIEWS = ['Three-vessel view', 'Four-chamber view', 'Five-chamber view', 'Left ventricular outflow tract (LVOT)', 'Right ventricular outflow tract (RVOT)', 'Systemic veins', 'Ductal arch', 'Aortic arch', 'Venae cavae']
 
-from .montage import LABELS
+from .montage import LABELS, LANDMARK_VIEWS
 
 VIEWS = list(dict.fromkeys(VIEWS + [label for _, label in LABELS]))
 
-LANDMARK_VIEWS = {
-    'Left ventricular dimension': {'Four-chamber view'},
-    'Right ventricular dimension': {'Four-chamber view'},
-    'Left ventricular length': {'Four-chamber view'},
-    'Right ventricular length': {'Four-chamber view'},
-    'Left atrial dimension': {'Four-chamber view'},
-    'Right atrial dimension': {'Four-chamber view'},
-    'Mitral annulus': {'Four-chamber view'},
-    'Tricuspid annulus': {'Four-chamber view'},
-    'Aortic valve diameter': {'Five-chamber view', 'Left ventricular outflow tract (LVOT)'},
-    'Pulmonary valve diameter': {'Right ventricular outflow tract (RVOT)', 'Short-axis views', 'Three-vessel view'},
-    'Aortic diameter': {'Three-vessel view', 'Three-vessel-and-trachea view (3VT)', 'Aortic arch'},
-    'Pulmonary artery diameter': {'Three-vessel view', 'Three-vessel-and-trachea view (3VT)', 'Right ventricular outflow tract (RVOT)', 'Short-axis views'},
-    'Superior vena cava diameter': {'Three-vessel-and-trachea view (3VT)', 'Bicaval view (SVC and IVC)', 'Systemic veins', 'Venae cavae'},
-    'Aortic isthmus diameter': {'Aortic arch'},
-    'Ductal arch diameter': {'Ductal arch'},
-}
+
 
 
 def selected_frame_spacing(metadata, frame_bounds):
@@ -103,6 +87,9 @@ def response(conn, item):
     data = dict(row) if row else {}
     montage = json.loads(data['montage_json']) if data.get('montage_json') else {}
     segmentation = montage.get('chamber_segmentation') or {}
+    if segmentation:
+        # Bind cached inference to its source image so the UI can reject stale masks.
+        segmentation['image_id'] = item['id']
     if segmentation.get('label_map') and not segmentation.get('quality_control'):
         # Recheck older cached masks so a stale response cannot republish pixel
         # counts as valid measurements after the quality gate was introduced.
@@ -164,7 +151,7 @@ def response(conn, item):
 
 @router.get('/images/{media_id}')
 def get_analysis(media_id: int):
-    conn, item, _ = record(media_id)
+    conn, item, image_path = record(media_id)
     try:
         init_tables(conn)
         data = response(conn, item)
@@ -190,6 +177,12 @@ def get_analysis(media_id: int):
                         'timestamp': review.get('timestamp'),
                         'reason': review.get('reason'),
                     }
+                    if review.get('action') == 'reject':
+                        segmentation['area_ratios'] = None
+                        segmentation['calibrated_areas_mm2'] = None
+                        segmentation['pair_overlays'] = {}
+                        segmentation['anatomical_pixel_counts'] = {}
+                        segmentation['measurement_status'] = 'Mask rejected by reviewer'
                     if review.get('action') == 'identify' and review.get('classes'):
                         # Rebuild labels from the saved image-specific review after page refresh.
                         import base64
@@ -200,20 +193,58 @@ def get_analysis(media_id: int):
                         class_map = {str(index): name for name, index in review['classes'].items()}
                         labels = np.asarray(Image.open(BytesIO(base64.b64decode(review['label_map'], validate=True))))
                         segmentation['anatomical_channels'] = class_map
+                        from .chamber_segmentation import same_frame_area_ratios, chamber_pair_overlay, assess_prediction_quality, assess_reviewed_prediction_quality
+                        segmentation['quality_control'] = (assess_reviewed_prediction_quality(labels)
+                            if segmentation.get('quality_control', {}).get('policy') == 'reviewed-five-class-unet-v1'
+                            else assess_prediction_quality(labels))
                         segmentation['anatomical_pixel_counts'] = {
                             name: int(np.count_nonzero(labels == int(index)))
                             for index, name in class_map.items() if name != 'Background'
                         }
-                        from .chamber_segmentation import same_frame_area_ratios
                         segmentation['area_ratios'] = same_frame_area_ratios(
                             segmentation['anatomical_pixel_counts'],
                             segmentation.get('quality_control') or {},
                         )
+                        segmentation['calibrated_areas_mm2'] = None
+                        if segmentation['quality_control']['measurements_eligible'] and segmentation.get('bounds'):
+                            bounds = segmentation['bounds']
+                            regions = (data.get('metadata') or {}).get('spatial_regions') or []
+                            matched = [region for region in regions if region['bounds'][0] <= bounds[0]
+                                and region['bounds'][1] <= bounds[1]
+                                and region['bounds'][2] >= bounds[0] + bounds[2] - 1
+                                and region['bounds'][3] >= bounds[1] + bounds[3] - 1]
+                            segmentation['calibrated_areas_mm2'] = None
+                            if len(matched) == 1:
+                                try:
+                                    from .measurements import validated_spacing
+                                    sx, sy = validated_spacing(matched[0])
+                                    segmentation['calibrated_areas_mm2'] = {name: count * sx * sy
+                                        for name, count in segmentation['anatomical_pixel_counts'].items()}
+                                except ValueError:
+                                    pass
+                        if segmentation['quality_control']['measurements_eligible']:
+                            source_pixels, _meta = load_image(image_path)
+                            x, y, width, height = segmentation.get('bounds') or [0, 0, labels.shape[1], labels.shape[0]]
+                            selected_pixels = source_pixels[y:y+height, x:x+width]
+                            segmentation['pair_overlays'] = {pair: chamber_pair_overlay(selected_pixels, labels, class_map, pair)
+                                for pair in ('ventricular-area', 'atrial-area')}
+                            segmentation['bounds'] = [x, y, width, height]
+                        else:
+                            segmentation['area_ratios'] = None
+                            segmentation['pair_overlays'] = {}
                         segmentation['mapping_source'] = 'Image-specific authenticated reviewer correction'
             except PyMongoError:
                 segmentation['review_status_unavailable'] = True
             except (KeyError, TypeError, ValueError, OSError):
                 segmentation['review_status_unavailable'] = True
+                segmentation['area_ratios'] = None
+                segmentation['calibrated_areas_mm2'] = None
+                segmentation['pair_overlays'] = {}
+                quality = segmentation.setdefault('quality_control', {})
+                quality['measurements_eligible'] = False
+                quality['flags'] = list(dict.fromkeys([*(quality.get('flags') or []),
+                    'Reviewed mask could not be aligned to its source panel.']))
+                segmentation['measurement_status'] = 'Measurement withheld: reviewed mask could not be aligned to its source panel'
         return {'success': True, 'data': data}
     finally:
         conn.close()
@@ -395,9 +426,18 @@ def analyse(media_id: int, single_four_chamber: bool = False, region_id: int | N
                             result['label_map'] = base64.b64encode(mask_file.getvalue()).decode('ascii')
                             from hashlib import sha256
                             result['region_id'] = region_id
+                            result['image_id'] = media_id
                             result['bounds'] = [left, top, width, height] if region_id is not None else [0, 0, frame.shape[1], frame.shape[0]]
                             identity_payload = [region_id, result['bounds'], result['version'], result['label_map']]
                             result['mask_id'] = sha256(json.dumps(identity_payload).encode()).hexdigest()
+                            from .chamber_segmentation import chamber_pair_overlay
+                            if result.get('quality_control', {}).get('measurements_eligible'):
+                                result['pair_overlays'] = {
+                                    pair: chamber_pair_overlay(frame, labels, result['anatomical_channels'], pair)
+                                    for pair in ('ventricular-area', 'atrial-area')
+                                }
+                            else:
+                                result['pair_overlays'] = {}
                             montage['chamber_segmentation'] = result
                         except (OSError, ValueError, ImportError, RuntimeError, KeyError) as exc:
                             montage['chamber_segmentation'] = {'status': 'unavailable', 'reason': str(exc), 'verified': False}
@@ -416,10 +456,12 @@ def analyse(media_id: int, single_four_chamber: bool = False, region_id: int | N
                             from hashlib import sha256
                             result['version'] = 'DPC-MSGATNet author checkpoint · research only'
                             result['region_id'] = region_id
+                            result['image_id'] = media_id
                             result['bounds'] = [left, top, width, height] if region_id is not None else [0, 0, frame.shape[1], frame.shape[0]]
                             identity_payload = [region_id, result['bounds'], result['version'], result['label_map']]
                             result['mask_id'] = sha256(json.dumps(identity_payload).encode()).hexdigest()
                             result['verified'] = False
+                            result['pair_overlays'] = {}
                             montage['chamber_segmentation'] = result
                         except (OSError, ValueError, ImportError, RuntimeError) as exc:
                             montage['chamber_segmentation'] = {'status': 'unavailable', 'reason': str(exc), 'verified': False}
@@ -520,6 +562,17 @@ def review_chamber_classes(media_id: int, body: ChamberClassReview, authorizatio
         counts = {name: int(np.count_nonzero(labels == index)) for name, index in body.classes.items()}
         if body.action == 'identify' and any(counts[name] == 0 for name in names - {'Background'}):
             raise ValueError('Each selected chamber class must contain pixels')
+        source_conn, _source_item, source_path = record(media_id)
+        source_conn.close()
+        source_pixels, _meta = load_image(source_path)
+        x, y, width, height = segmentation.get('bounds') or [0, 0, source_pixels.shape[1], source_pixels.shape[0]]
+        source_pixels = source_pixels[y:y+height, x:x+width]
+        if source_pixels.shape[:2] != labels.shape:
+            raise ValueError('Saved mask coordinates do not match its source image region')
+        from .chamber_segmentation import chamber_pair_overlay, same_frame_area_ratios
+        pair_overlays = ({pair: chamber_pair_overlay(source_pixels, labels,
+            {str(index): name for name, index in body.classes.items()}, pair)
+            for pair in ('ventricular-area', 'atrial-area')} if body.action == 'identify' else {})
     except (ValueError, OSError) as exc:
         raise HTTPException(422, str(exc)) from exc
     scope = {'_id': media_id, 'patient_id': str(item['patient_id']), 'visit_id': str(item['visit_id'])}
@@ -599,7 +652,6 @@ def review_chamber_classes(media_id: int, body: ChamberClassReview, authorizatio
             raise HTTPException(409, 'Fetus assignment changed; reload before saving')
     except PyMongoError as exc:
         raise HTTPException(503, 'Could not save chamber class review') from exc
-    from .chamber_segmentation import same_frame_area_ratios
     anatomical_counts = {name: counts[name] for name in names - {'Background'}}
     return {'success': True, 'data': {
         'action': 'identify',
@@ -608,6 +660,8 @@ def review_chamber_classes(media_id: int, body: ChamberClassReview, authorizatio
         'anatomical_channels': {str(index): name for name, index in body.classes.items()},
         'anatomical_pixel_counts': anatomical_counts,
         'area_ratios': same_frame_area_ratios(anatomical_counts, mask_quality),
+        'pair_overlays': pair_overlays,
+        'calibrated_areas_mm2': ({name: counts[name] * area_scale for name in names - {'Background'}} if calibration else None),
         'quality_control': mask_quality,
         'mapping_source': 'Image-specific authenticated reviewer correction',
         'review_details': {'reviewer': reviewer, 'timestamp': timestamp, 'reason': body.reason.strip()},
@@ -1196,6 +1250,7 @@ def export_landmark_labels(media_id: int, authorization: str | None = Header(Non
     superseded = {entry.get('supersedes') for entry in entries}
     conn, item, _ = record(media_id)
     conn.close()
+    panels = ((item.get('analysis') or {}).get('montage') or {}).get('regions', [])
     group = sha256(str(item['patient_id']).encode()).hexdigest()
     samples = []
     landmark_names = set()
@@ -1217,10 +1272,22 @@ def export_landmark_labels(media_id: int, authorization: str | None = Header(Non
             continue
         # Caliper endpoint order is geometric because the editor has no anatomical endpoint roles.
         ordered = sorted(points, key=lambda point: (point[0], point[1]))
+        region_id = result.get('region_id')
+        bounds = None
+        if region_id is not None:
+            panel = next((panel for panel in panels if panel['id'] == region_id), None)
+            if panel is None:
+                continue
+            bounds = panel['bounds']
+            x, y, width, height = bounds
+            ordered = [[px - x, py - y] for px, py in ordered]
+            if not all(0 <= px < width and 0 <= py < height for px, py in ordered):
+                continue
         names = [f'{view}/{label}/endpoint-{index}' for index in (1, 2)]
         landmark_names.update(names)
         samples.append({
-            'image': f'images/{media_id}.png', 'landmarks': dict(zip(names, ordered)),
+            'image': (f'images/{media_id}-panel-{region_id}.png' if bounds else f'images/{media_id}.png'),
+            'source_bounds': bounds, 'landmarks': dict(zip(names, ordered)),
             'patient_group_id': group, 'review_status': 'approved',
             'reviewer': review['reviewer'], 'annotation_id': key,
             'anatomical_view': view, 'region_id': result.get('region_id'),
@@ -1243,11 +1310,23 @@ def export_landmark_archive(media_id: int, authorization: str | None = Header(No
     conn, _, path = record(media_id)
     conn.close()
     pixels, _ = load_image(path)
-    image_bytes = io.BytesIO()
-    Image.fromarray((normalise(pixels) * 255).astype('uint8')).save(image_bytes, format='PNG')
     archive = io.BytesIO()
     with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED) as output:
-        output.writestr(f'images/{media_id}.png', image_bytes.getvalue())
+        written = set()
+        for sample in manifest['samples']:
+            filename = sample['image']
+            if filename in written:
+                continue
+            crop = pixels
+            if sample.get('source_bounds'):
+                x, y, width, height = sample['source_bounds']
+                crop = pixels[y:y + height, x:x + width]
+                if x < 0 or y < 0 or crop.shape[:2] != (height, width):
+                    raise HTTPException(422, 'Annotated panel no longer matches the source image')
+            image_bytes = io.BytesIO()
+            Image.fromarray((normalise(crop) * 255).astype('uint8')).save(image_bytes, format='PNG')
+            output.writestr(filename, image_bytes.getvalue())
+            written.add(filename)
         output.writestr('dataset.json', json.dumps(manifest, indent=2))
     return Response(archive.getvalue(), media_type='application/zip',
                     headers={'Content-Disposition': f'attachment; filename="landmark-labels-{media_id}.zip"'})

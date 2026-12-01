@@ -4,7 +4,7 @@ import FetalDicomCine from './FetalDicomCine'
 import FetalContours from './FetalContours'
 import FetalReview from './FetalReview'
 import FetalLandmarks from './FetalLandmarks'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { workspaceService } from '../api/workspaceService'
 import { mediaForContext } from '../api/mediaAssets'
 import { Section } from './WorkspaceUI'
@@ -34,11 +34,13 @@ export default function FetalScientificAnalysis({ assets, patientId, visitId, vi
   const [datasetRevision, setDatasetRevision] = useState(0)
   const [contourResult, setContourResult] = useState(null)
   const [error, setError] = useState('')
+  const segmentationRequest = useRef(0)
   const visit = visits.find((item) => String(item.id) === String(visitId))
   const isFetal = (visit?.scan_type || visit?.visit_type || '').toLowerCase() === 'fetal echo'
   const otherImages = assets.filter((item) => item.patient_id && item.visit_id && ((item.type || '').startsWith('image/') || item.isDicom) && (String(item.patient_id) !== String(patientId) || String(item.visit_id) !== String(visitId)))
   const images = mediaForContext(assets, patientId, visitId).filter((item) => (item.type || '').startsWith('image/') || item.isDicom)
   useEffect(() => {
+    segmentationRequest.current += 1
     setSelected(''); setAnalysis(null); setClassifications({}); setMeasurements([]); setCineMeasurements([]); setDopplerTrace(null); setError('')
   }, [patientId, visitId])
   useEffect(() => {
@@ -65,6 +67,11 @@ export default function FetalScientificAnalysis({ assets, patientId, visitId, vi
       if (!active) return
       setAnalysis(result.data)
       const montage = result.data.montage
+      const savedChamber = montage?.chamber_segmentation
+      if (savedChamber?.region_id != null) {
+        setPanelId(String(savedChamber.region_id))
+        setPanelViews((current) => ({ ...current, [savedChamber.region_id]: 'Four-chamber view' }))
+      }
       const labelled = (montage?.regions || []).filter((region) => region.view === 'Four-chamber view')
       if (montage?.focus?.status === 'Outdated inference') {
         const fresh = await workspaceService.analyseFetalImage(selected, true, montage.focus.region_id ?? undefined)
@@ -90,7 +97,9 @@ export default function FetalScientificAnalysis({ assets, patientId, visitId, vi
     if (!asset) return
     try { setError(''); await onOpenImageVisit(asset) } catch (err) { setError(err.message || 'Could not open the image visit.') }
   }
-  const addMeasurement = (measurement) => setMeasurements((current) => [...current.filter((item) => item.name !== measurement.name), measurement])
+  const addMeasurement = (measurement) => setMeasurements((current) => [...current.filter((item) =>
+    !(item.name === measurement.name && item.image_id === measurement.image_id && item.region_id === measurement.region_id
+      && item.cardiac_phase === measurement.cardiac_phase)), measurement])
   const saveClassification = async (value) => {
     try {
       const result = await workspaceService.classifyFetalImage(selected, value)
@@ -99,18 +108,30 @@ export default function FetalScientificAnalysis({ assets, patientId, visitId, vi
     } catch { setError('Could not save the manual classification.') }
   }
   const segmentRegion = async (regionId) => {
+    const requestId = ++segmentationRequest.current
+    const targetImageId = image?.id
+    if (!targetImageId) return
     setBusy(true)
     setError('')
     try {
-      const result = await workspaceService.analyseFetalImage(image.id, true, regionId)
-      setAnalysis(result.data)
-      if (!result.data?.montage?.chamber_segmentation) {
+      setPanelId(String(regionId))
+      setPanelViews((current) => ({ ...current, [regionId]: 'Four-chamber view' }))
+      setMeasurements([]); setContourResult(null)
+      setAnalysis((current) => String(current?.image_id) === String(targetImageId)
+        ? { ...current, montage: { ...current.montage, chamber_segmentation: null, focus: null } }
+        : current)
+      const result = await workspaceService.analyseFetalImage(targetImageId, true, regionId)
+      if (String(targetImageId) === String(selected) && segmentationRequest.current === requestId) setAnalysis(result.data)
+      if (String(targetImageId) === String(selected) && segmentationRequest.current === requestId
+          && !result.data?.montage?.chamber_segmentation) {
         setError('The running backend does not include chamber segmentation. Restart it using run-fetal-research.sh --noncommercial-research, then analyse the panel again.')
       }
     } catch (failure) {
-      setError(failure.response?.data?.detail || 'FOCUS segmentation failed.')
+      if (String(targetImageId) === String(selected) && segmentationRequest.current === requestId) {
+        setError(failure.response?.data?.detail || 'FOCUS segmentation failed.')
+      }
     } finally {
-      setBusy(false)
+      if (segmentationRequest.current === requestId) setBusy(false)
     }
   }
   const image = images.find((item) => String(item.id) === selected)
@@ -163,37 +184,46 @@ export default function FetalScientificAnalysis({ assets, patientId, visitId, vi
     ] : []),
     ...(focusCandidates.length ? focusCandidates : []),
   ].map((item) => ({ ...item, quality_flags: focus.flags || [] })) : []
-  const chamberSegmentation = analysis?.montage?.chamber_segmentation
-  const chamberQualityPassed = chamberSegmentation?.quality_control?.measurements_eligible === true
+  const chamberSegmentation = String(analysis?.image_id) === String(image?.id) ? analysis?.montage?.chamber_segmentation : null
+  const chamberContextMatches = Boolean(chamberSegmentation && (chamberSegmentation.region_id != null
+    ? String(chamberSegmentation.region_id) === String(panelId)
+    : regions.length <= 1 && selectedAnatomicalView === 'Four-chamber view'))
+  const chamberQualityPassed = chamberContextMatches && chamberSegmentation?.quality_control?.measurements_eligible === true
     && chamberSegmentation?.review_action !== 'reject'
   const chamberMappingConfirmed = chamberSegmentation?.review_action === 'identify'
     || (chamberSegmentation?.mapping_locked === true && chamberSegmentation?.mapping_verified === true)
   const chamberAreas = chamberSegmentation?.calibrated_areas_mm2
   const chamberPixelAreas = chamberSegmentation?.anatomical_pixel_counts
-  const chamberCandidates = chamberQualityPassed && chamberMappingConfirmed ? (chamberAreas
+  const chamberOverlayFor = (name) => chamberSegmentation?.pair_overlays?.[
+    name === 'Left atrium area' || name === 'Right atrium area' || name === 'LA/RA area ratio'
+      ? 'atrial-area' : 'ventricular-area'
+  ]
+  const chamberCandidates = chamberQualityPassed && chamberMappingConfirmed ? [
+    ...(chamberAreas
     ? Object.entries(chamberAreas).map(([structure, value]) => ({
       name: `${structure} area`, structure, value, unit: 'mm²', calibration: true,
       image_id: image?.id, region_id: chamberSegmentation.region_id, anatomical_view: 'Four-chamber view',
       method: `${chamberSegmentation.model_name || 'DPC-MSGATNet'} segmented area`, source: chamberSegmentation.version,
-      model_candidate: true, verified: false, overlay: chamberSegmentation.overlay,
+      model_candidate: true, verified: false, overlay: chamberOverlayFor(`${structure} area`),
+      mask_id: chamberSegmentation.mask_id,
     }))
-    : [
-      ...Object.entries(chamberPixelAreas || {}).map(([structure, value]) => ({
+    : Object.entries(chamberPixelAreas || {}).map(([structure, value]) => ({
         name: `${structure} area`, structure, value, unit: 'pixels²', research_candidate: true,
         image_id: image?.id, region_id: chamberSegmentation.region_id, anatomical_view: 'Four-chamber view',
         method: `${chamberSegmentation.model_name || 'DPC-MSGATNet'} segmented pixel area`,
         source: chamberSegmentation.version, model_candidate: true, verified: false,
-        overlay: chamberSegmentation.overlay,
+        overlay: chamberOverlayFor(`${structure} area`), mask_id: chamberSegmentation.mask_id,
         annotation_coordinates: chamberSegmentation.label_map ? { label_map: chamberSegmentation.label_map } : undefined,
-      })),
+      }))),
       ...Object.entries(chamberSegmentation?.area_ratios || {}).map(([name, value]) => ({
         name, value, unit: 'ratio', image_id: image?.id,
         region_id: chamberSegmentation.region_id, anatomical_view: 'Four-chamber view',
         method: `${chamberSegmentation.model_name || 'DPC-MSGATNet'} same-frame area ratio`, source: chamberSegmentation.version,
-        model_candidate: true, verified: false, overlay: chamberSegmentation.overlay,
+        model_candidate: true, verified: false, overlay: chamberOverlayFor(name),
+        mask_id: chamberSegmentation.mask_id,
         annotation_coordinates: chamberSegmentation.label_map ? { label_map: chamberSegmentation.label_map } : undefined,
       })),
-    ]) : []
+    ] : []
   const reportRows = [...chartMeasurements, ...focusMeasurements, ...chamberCandidates, ...savedMeasurements,
     ...dataset.filter((row) => row.measurement_id && !savedMeasurements.some((saved) => saved.measurement_id === row.measurement_id))
       .map((row) => ({ ...row, decision: ['approved', 'rejected'].includes(row.verification_status)
@@ -218,7 +248,7 @@ export default function FetalScientificAnalysis({ assets, patientId, visitId, vi
         <div><label className="field-label">Manual anatomical view<select className="field-control" disabled={!image} value={classifications[selected] || ''} onChange={(event) => saveClassification(event.target.value)}><option value="">Unclassified</option>{views.map((view) => <option key={view}>{view}</option>)}</select></label><div className="mt-3 flex min-h-48 items-center justify-center bg-slate-100 p-4 text-center text-sm text-slate-600">{analysis?.montage?.focus?.overlay ? <img src={analysis.montage.focus.overlay} alt="FOCUS segmentation overlay" className="max-h-96 object-contain" /> : "Confirm a single four-chamber view and run segmentation to view the overlay."}</div></div></div>
       </Section>
       {image && <p className="text-sm text-slate-600">{image.name} · {image.type || "Unknown format"} · {Math.round((image.size || 0) / 1024)} KB</p>}
-      {regions.length > 1 && <details id="measure-panel" className="rounded-lg border border-slate-200 bg-white p-4"><summary className="cursor-pointer font-semibold">Measure an image panel</summary><p className="my-2 text-sm text-slate-600">Choose the view you want to annotate. Measurements use this panel's original image coordinates.</p><label className="field-label">Panel<select className="field-control" value={panelId} onChange={(event) => { setPanelId(event.target.value); setMeasurements([]); setContourResult(null) }}><option value="">Select a panel</option>{regions.map((region) => <option key={region.id} value={region.id}>Panel {region.id} · {region.view || 'label uncertain'}</option>)}</select></label>{selectedPanel && <><img src={selectedPanel.preview} alt={`Selected panel ${selectedPanel.id}`} className="mt-2 max-h-48 bg-black"/><label className="field-label">Confirm or correct anatomical view<select className="field-control" value={panelViews[panelId] || ''} onChange={(event) => { setPanelViews({ ...panelViews, [panelId]: event.target.value }); setMeasurements([]); setContourResult(null); if (event.target.value === 'Four-chamber view' && selectedPanel) segmentRegion(selectedPanel.id) }}><option value="">Select a view</option>{views.map((view) => <option key={view}>{view}</option>)}</select></label><p className="text-sm">Manual panel selection is unverified and applies to this session.</p></>}</details>}
+      {regions.length > 1 && <details id="measure-panel" className="rounded-lg border border-slate-200 bg-white p-4"><summary className="cursor-pointer font-semibold">Measure an image panel</summary><p className="my-2 text-sm text-slate-600">Choose the view you want to annotate. Measurements use this panel's original image coordinates.</p><label className="field-label">Panel<select className="field-control" value={panelId} onChange={(event) => { segmentationRequest.current += 1; setBusy(false); setPanelId(event.target.value); setMeasurements([]); setContourResult(null); setAnalysis((current) => current?.image_id === image?.id ? { ...current, montage: { ...current.montage, chamber_segmentation: null, focus: null } } : current) }}><option value="">Select a panel</option>{regions.map((region) => <option key={region.id} value={region.id}>Panel {region.id} · {region.view || 'label uncertain'}</option>)}</select></label>{selectedPanel && <><img src={selectedPanel.preview} alt={`Selected panel ${selectedPanel.id}`} className="mt-2 max-h-48 bg-black"/><label className="field-label">Confirm or correct anatomical view<select className="field-control" value={panelViews[panelId] || ''} onChange={(event) => { setPanelViews({ ...panelViews, [panelId]: event.target.value }); setMeasurements([]); setContourResult(null); if (event.target.value === 'Four-chamber view' && selectedPanel) segmentRegion(selectedPanel.id) }}><option value="">Select a view</option>{views.map((view) => <option key={view}>{view}</option>)}</select></label><p className="text-sm">Manual panel selection is unverified and applies to this session.</p></>}</details>}
       {selectedPanel && <Section title="Panel review"><label className="field-label">Review credential<input className="field-control" type="password" autoComplete="off" value={panelToken} onChange={(event) => setPanelToken(event.target.value)} /></label><label className="field-label">Review reason<input className="field-control" value={panelReason} onChange={(event) => setPanelReason(event.target.value)} /></label><div className="flex gap-2"><button type="button" className="secondary-button" disabled={!panelToken} onClick={loadPanelReviews}>Load panel history</button><button type="button" className="secondary-button" disabled={!panelToken || !panelReason.trim() || !panelViews[panelId]} onClick={savePanelReview}>Save panel review</button></div><p role="status" className="text-sm">{panelMessage}</p>{panelReviews.filter((review) => review.region_id === selectedPanel.id && JSON.stringify(review.bounds) === JSON.stringify(selectedPanel.bounds)).map((review, index) => <p key={index} className="text-sm">{review.view} · {review.reviewer} · {review.timestamp} · {review.reason}</p>)}</Section>}
       {image && analysis?.image_id === image.id && analysis.metadata?.width > 0 && (regions.length <= 1 || (selectedPanel && selectedAnatomicalView)) && <FetalLandmarks key={`axis-landmark-${image.id}-${panelId}`} image={image} metadata={analysis.metadata} panel={selectedPanel} anatomicalView={selectedAnatomicalView} allowedLabels={['Cardiac axis angle']} onMeasurement={addMeasurement} onSaved={() => setDatasetRevision((value) => value + 1)} onInvalidate={(name) => setMeasurements((current) => current.filter((item) => item.name !== name))} />}
       {image && analysis?.image_id === image.id && (regions.length <= 1 || (selectedPanel && panelViews[panelId] === 'Four-chamber view')) && <div id="chamber-contours"><FetalContours key={`contours-${image.id}-${panelId}-${panelViews[panelId] || ''}`} image={image} metadata={analysis.metadata} panel={selectedPanel || (regions.length === 1 ? regions[0] : null)} anatomicalView={panelViews[panelId] || classifications[image.id] || ''} onMeasurement={addMeasurement} onSaved={() => setDatasetRevision((value) => value + 1)} onResult={setContourResult} onInvalidate={(name) => { if (!name || name === 'heart area' || name === 'thorax area') { setContourResult(null); setMeasurements((current) => current.filter((item) => !['Cardiac area', 'Thoracic area', 'Cardiothoracic area ratio'].includes(item.name))) } else setMeasurements((current) => current.filter((item) => item.name !== name)) }} /></div>}

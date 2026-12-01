@@ -107,6 +107,9 @@ class PersistenceIntegrationTests(unittest.TestCase):
                 self.assertEqual(result['channel_pixel_counts']['1'], 16)
                 self.assertFalse(result['verified'])
                 self.assertTrue(result['mask_id'])
+                self.assertEqual(result['image_id'], 72)
+                self.assertEqual(set(result['pair_overlays']), {'ventricular-area', 'atrial-area'})
+                self.assertNotEqual(result['pair_overlays']['ventricular-area'], result['pair_overlays']['atrial-area'])
 
         with patch.dict('os.environ', {'ECHO_FETAL_CHAMBER_MODEL_MANIFEST': '/test/model-manifest.json'}, clear=True), \
              patch('fetal_ai.routes.record', return_value=(conn, item, 'test.png')), \
@@ -242,6 +245,8 @@ class PersistenceIntegrationTests(unittest.TestCase):
                 refreshed = (await client.get(base)).json()['data']['montage']['chamber_segmentation']
                 self.assertEqual(refreshed['anatomical_channels']['1'], 'Left ventricle')
                 self.assertEqual(refreshed['anatomical_pixel_counts']['Left ventricle'], 1)
+                self.assertEqual(set(refreshed['pair_overlays']), {'ventricular-area', 'atrial-area'})
+                first_pair_overlays = dict(refreshed['pair_overlays'])
                 self.assertEqual(refreshed['review_action'], 'identify')
                 rows = (await client.get(base + '/scientific-dataset')).json()['data']
                 self.assertEqual(len(rows), 4)
@@ -254,15 +259,22 @@ class PersistenceIntegrationTests(unittest.TestCase):
                 refreshed = (await client.get(base)).json()['data']['montage']['chamber_segmentation']
                 self.assertEqual(refreshed['anatomical_channels']['2'], 'Left ventricle')
                 self.assertEqual(refreshed['mapping_source'], 'Image-specific authenticated reviewer correction')
+                self.assertEqual(set(refreshed['pair_overlays']), {'ventricular-area', 'atrial-area'})
+                self.assertNotEqual(refreshed['pair_overlays']['ventricular-area'], first_pair_overlays['ventricular-area'])
+                self.assertEqual(refreshed['pair_overlays']['atrial-area'], first_pair_overlays['atrial-area'])
                 rejected = await client.post(base + '/chamber-classes/review', headers=auth,
                                              json={'action': 'reject', 'mask_id': 'synthetic-mask', 'reason': 'synthetic rejected mask'})
                 self.assertEqual(rejected.status_code, 200, rejected.text)
                 rows = (await client.get(base + '/scientific-dataset')).json()['data']
                 self.assertEqual({row['verification_status'] for row in rows}, {'rejected'})
+                refreshed = (await client.get(base)).json()['data']['montage']['chamber_segmentation']
+                self.assertEqual(refreshed['pair_overlays'], {})
+                self.assertIsNone(refreshed.get('area_ratios'))
                 await client.put(base + '/fetus', headers=auth, json={'pregnancy': 'P', 'fetus': 'B', 'reason': 'test'})
                 self.assertEqual((await client.get(base + '/scientific-dataset')).json()['data'], [])
         with patch.dict('os.environ', {'ECHO_FETAL_REVIEWERS': json.dumps(reviewers)}), \
-             patch('fetal_ai.routes.record', return_value=(Connection(), item, '')), \
+             patch('fetal_ai.routes.record', return_value=(Connection(), item, 'synthetic.png')), \
+             patch('fetal_ai.routes.load_image', return_value=(np.full((8, 8), 100, dtype=np.uint8), {'width':8,'height':8})), \
              patch('fetal_ai.routes.init_tables'), patch('fetal_ai.routes.response', return_value=analysis), \
              patch('fetal_ai.longitudinal.database', return_value=store):
             asyncio.run(run())
@@ -341,6 +353,24 @@ class PersistenceIntegrationTests(unittest.TestCase):
                 rows = (await client.get(base + '/scientific-dataset')).json()['data']
                 self.assertEqual(len(rows), 4)
                 self.assertTrue(set(ids).isdisjoint(row['measurement_id'] for row in rows))
+                chamber_pair = {
+                    'pair': 'ventricles', 'first': [[10, 10], [20, 10], [20, 20], [10, 20]],
+                    'second': [[30, 10], [50, 10], [50, 20], [30, 20]],
+                    'region_id': 1, 'anatomical_view': 'Four-chamber view', 'cardiac_phase': 'diastole',
+                }
+                measured = await client.post(base + '/chamber-area-comparison', headers=auth, json=chamber_pair)
+                self.assertEqual(measured.status_code, 200, measured.text)
+                chamber_result = measured.json()['data']
+                self.assertEqual(chamber_result['ratio_name'], 'LV/RV area ratio')
+                self.assertEqual(chamber_result['ratio'], 0.5)
+                self.assertTrue(all(row['unit'] == 'mm²' for row in chamber_result['measurements'][:2]))
+                self.assertTrue(all(row['calibration'] for row in chamber_result['measurements'][:2]))
+                saved_rows = (await client.get(base + '/scientific-dataset')).json()['data']
+                saved_chamber_pair = [row for row in saved_rows if row['name'] in {
+                    'Left ventricle area', 'Right ventricle area', 'LV/RV area ratio'}
+                    and row['cardiac_phase'] == 'diastole']
+                self.assertEqual(len(saved_chamber_pair), 3)
+                self.assertTrue(all(row['unit'] in {'mm²', 'ratio'} for row in saved_chamber_pair))
                 await assign('B')
                 self.assertEqual((await client.get(base + '/measurements/review-history', headers=auth)).json()['data']['measurements'], [])
                 self.assertEqual((await client.get(base + '/panels/reviews', headers=auth)).json()['data'], [])
@@ -353,7 +383,7 @@ class PersistenceIntegrationTests(unittest.TestCase):
                 forbidden = await client.post(base + f'/measurements/{revised}/review', headers=auth, json={'state': 'approved', 'reason': 'wrong fetus'})
                 self.assertEqual(forbidden.status_code, 404)
                 await assign('A')
-                self.assertEqual(len((await client.get(base + '/measurements/review-history', headers=auth)).json()['data']['measurements']), 8)
+                self.assertEqual(len((await client.get(base + '/measurements/review-history', headers=auth)).json()['data']['measurements']), 11)
 
         with patch.dict('os.environ', {'ECHO_FETAL_REVIEWERS': json.dumps(reviewers)}), \
              patch('fetal_ai.routes.record', return_value=(Connection(), item, '')), \

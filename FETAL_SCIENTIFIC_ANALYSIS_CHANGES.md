@@ -559,3 +559,70 @@ The existing Cardiologist review component can export approved landmark labels u
 5. **Independent DPC class mapping verification (`backend/fetal_ai/evaluate_chambers.py`)**: Added `verify_dpc_class_mapping` and `--dpc-mapping-manifest` to require `verified_by`, matching `checkpoint_sha256`, and explicit `0..4` channel mapping before using a DPC checkpoint as a baseline.
 6. **Reusable dataset comparison interface (`backend/fetal_ai/dataset_comparison.py`, `backend/tests/test_dataset_comparison.py`)**: Implemented `compare_datasets` for `chamber_ratios`, `ventricular_dimensions`, `valve_diameters`, and `vessel_diameters`; `pytest` passed 2/2 tests.
 7. **Browser verification (7 graphs & FOCUS v3)**: Blocked on Chrome DevTools MCP (`DevToolsActivePort` not found).
+
+## 2026-11-30 Pair-specific chamber overlays and panel state
+
+### `backend/fetal_ai/chamber_segmentation.py` — `chamber_pair_overlay`
+
+```python
+pair_names = {
+    'ventricular-area': ('Left ventricle', 'Right ventricle'),
+    'atrial-area': ('Left atrium', 'Right atrium'),
+}.get(pair)
+wanted = {index for index, name in index_to_name.items() if name in pair_names}
+for index in wanted:
+    mask = label_map == index
+    color = np.asarray(colors[index_to_name[index]], dtype=np.float32)
+    image[mask] = (image[mask].astype(np.float32) * .45 + color * .55).astype(np.uint8)
+```
+
+The helper uses the mapping attached to the current model result, then changes only the two requested chamber classes. All other pixels, including background, stay as in the source panel. This avoids assuming one class order for DPC-MSGATNet and another for the reviewed five-class U-Net. NumPy boolean indexing selects the matching pixels.
+
+### `backend/fetal_ai/routes.py` — `analyse`, `get_analysis`, `review_chamber_classes`
+
+```python
+if quality_control['measurements_eligible'] and mapping_is_confirmed:
+    pair_overlays = {
+        pair: chamber_pair_overlay(source_panel, labels, class_map, pair)
+        for pair in ('ventricular-area', 'atrial-area')
+    }
+else:
+    pair_overlays = {}
+```
+
+Analysis only generates the paired views after technical mask checks and mapping confirmation. The review and retrieval routes rebuild counts, ratios, calibrated areas and both overlays from the saved label map and the exact source-panel crop; rejecting a mask removes the overlays and measurement candidates. This keeps a reviewed class correction consistent after page refresh. NumPy `count_nonzero` and per-class equality masks derive results from the same segmentation array. The existing 80% dominance and boundary checks were not changed.
+
+### `frontend/src/components/FetalScientificAnalysis.jsx` — `segmentRegion` and chamber candidates
+
+```jsx
+setPanelId(String(region.id))
+setPanelViews((current) => ({ ...current, [region.id]: 'Four-chamber view' }))
+setMeasurements([])
+setContourResult(null)
+```
+
+Explicitly confirming a four-chamber region now selects that panel for the existing annotation controls and clears old results. A request counter and image identity check discard responses that arrive after the user changes image or panel. Automatic chamber candidates also require the current image and region, passed quality checks and a confirmed anatomical mapping, and each candidate receives its own pair overlay.
+
+### `frontend/src/components/FetalScientificGraphs.jsx` — LV/RV and LA/RA cards
+
+```jsx
+const overlay = chamberSegmentation?.pair_overlays?.[definition.id]
+```
+
+Each card displays its matching overlay only when the saved segmentation belongs to the selected image and panel, passes technical checks, and has a confirmed non-rejected map. It no longer reuses the complete five-class overlay in both cards. Existing paired contour controls remain immediately available for a confirmed four-chamber panel.
+
+### Verification
+
+- `test_chamber_segmentation.py`: **8/8 passed**. Covers both model-specific channel maps, pair separation, unchanged background, invalid shapes, the existing quality gate, calibration and ratios.
+- `test_fetal_persistence_integration.py`: **4/4 passed**. Covers inference context, authenticated class mapping/correction, rejected-mask withholding, recomputation after retrieval, and paired measurement persistence.
+- Frontend test suite (`node --test tests/*.js tests/*.mjs`): **26/26 passed**. Includes pair-specific overlays and stale image/panel rejection.
+- `npm run build`: **passed**. Existing Vite warning remains for the 1.10 MB minified JS bundle.
+- Live browser check, `http://localhost:3000/images#measure-panel`, patient `PAT1001234`, image `fetal_echo_image.jpeg` (#4), Panel 2: selected and explicitly confirmed as a single four-chamber panel; inference returned; both cards used Panel 2 and both paired annotation tools were visible. The actual DPC mask was withheld: class 0 covered **93.7%** of the panel and a predicted mask touched the panel edge. No LV/RV or LA/RA model measurement or overlay was shown for this JPEG. The browser displayed the failure evidence rather than bypassing QC.
+- Browser contour drawing/saving on this JPEG was not performed because that would create unverified patient annotations. The isolated API tests verify saved paired contours and retrieval; the live page confirmed the tools are available. No clinical validation is claimed.
+
+## Automatic analysis integration follow-up
+
+- `montage.py`, `analyse_montage` and `supported_landmarks`: each OCR-labelled panel now returns `supported_landmarks(matched)`, using the same view definitions imported by the API. An uncertain panel returns no automatically routed landmarks. This is eligibility metadata and does not establish anatomical correctness.
+- `routes.py`, `export_landmark_labels` and `export_landmark_archive`: approved panel labels use `[[px - x, py - y] for px, py in ordered]`, and the ZIP writes `pixels[y:y + height, x:x + width]` to the corresponding panel filename. Translating coordinates and slicing the NumPy array keeps the training labels aligned with the cropped ultrasound. Whole-image labels retain the original coordinate system and patient grouping. Three existing landmark pipeline tests passed in the PyTorch environment. A focused test for a nonzero-offset export remains outstanding.
+- `FetalScientificAnalysis.jsx`, chamber candidates: the ratio records are appended independently of the area unit selection, so valid calibrated areas and same-mask dimensionless ratios coexist. The frontend suite passed 26/26 and the production build passed with existing size and Browserslist warnings.
+- Earlier browser verification in this workspace showed that the JPEG's Panel 2 DPC prediction failed the technical gate with 93.7% class-0 coverage and a boundary-touching mask. No fresh browser or calibrated acquisition run was completed in this pass. Checkpoint mapping verification on genuine labelled data, automatic landmark orchestration, geometric axis model support and clinical validation remain open.
