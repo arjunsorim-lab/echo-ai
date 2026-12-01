@@ -67,6 +67,14 @@ class ChamberInputTests(unittest.TestCase):
         self.assertFalse(quality['measurements_eligible'])
         self.assertTrue(any('93.6%' in flag for flag in quality['flags']))
 
+    def test_checkpoint_specific_background_retains_foreground_quality_gate(self):
+        labels = np.zeros((20, 20), dtype=np.uint8)
+        labels[4, 4:8] = [1, 2, 3, 4]
+        self.assertTrue(assess_prediction_quality(labels, background=0)['measurements_eligible'])
+        self.assertFalse(assess_prediction_quality(labels)['measurements_eligible'])
+        labels[0, 1] = 1
+        self.assertFalse(assess_prediction_quality(labels, background=0)['measurements_eligible'])
+
     def test_predicted_foreground_touching_edge_is_withheld(self):
         labels = np.full((12, 12), 4, dtype=np.uint8)
         labels[0:2, 0:2] = 0

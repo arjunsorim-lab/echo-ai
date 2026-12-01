@@ -1,0 +1,39 @@
+{
+  "source": "https://github.com/1024Strawberries/FH-3K/releases/tag/FH-3K-V1",
+  "image_file_count": 250,
+  "unique_grayscale_images": 198,
+  "annotation_file_count": 250,
+  "unique_annotation_files": 50,
+  "annotation_hash_multiplicity": {
+    "5": 50
+  },
+  "annotation_labels_by_directory": {
+    "3V-Labels": {
+      "PA": 50,
+      "AA": 50
+    },
+    "3VT-Labels": {
+      "PA": 50,
+      "AA": 50
+    },
+    "4CH-Labels": {
+      "PA": 50,
+      "AA": 50
+    },
+    "LVOT-Labels": {
+      "PA": 50,
+      "AA": 50
+    },
+    "RVOT-Labels": {
+      "PA": 50,
+      "AA": 50
+    }
+  },
+  "cross_view_duplicate_groups": {
+    "4CH-images|LVOT-images": 50
+  },
+  "chamber_training_eligible": false,
+  "landmark_training_eligible": false,
+  "patient_grouping_verified": false,
+  "note": "Only these released archives were audited; this does not assess the unreleased full dataset."
+}

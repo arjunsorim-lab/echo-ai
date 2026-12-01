@@ -212,6 +212,7 @@ def panel_text(crop):
 
 
 LANDMARK_VIEWS = {
+    'Cardiac axis angle': {'Four-chamber view'},
     'Left ventricular dimension': {'Four-chamber view'},
     'Right ventricular dimension': {'Four-chamber view'},
     'Left ventricular length': {'Four-chamber view'},

@@ -60,7 +60,7 @@ def chamber_pair_overlay(pixels, labels, anatomical_channels, pair):
     return 'data:image/png;base64,' + base64.b64encode(output.getvalue()).decode('ascii')
 
 
-def assess_prediction_quality(labels):
+def assess_prediction_quality(labels, background=4):
     """Apply technical mask checks before allowing chamber measurements."""
     labels = np.asarray(labels)
     if labels.ndim != 2 or labels.size == 0 or not np.isfinite(labels).all():
@@ -73,14 +73,15 @@ def assess_prediction_quality(labels):
     flags = []
     if np.any(counts == 0):
         flags.append('At least one documented class is empty.')
-    dominant_fraction = float(fractions[:4].max())
+    foreground_classes = [index for index in range(5) if index != background]
+    dominant_class = max(foreground_classes, key=lambda index: fractions[index])
+    dominant_fraction = float(fractions[dominant_class])
     if dominant_fraction > MAX_SINGLE_CHAMBER_FRACTION:
-        dominant_class = int(np.argmax(fractions[:4]))
         flags.append(
             f"Class {dominant_class} occupies {dominant_fraction:.1%} of the panel; "
             f"this exceeds the {MAX_SINGLE_CHAMBER_FRACTION:.0%} technical mask sanity limit."
         )
-    foreground = labels != 4
+    foreground = labels != background
     if foreground[0].any() or foreground[-1].any() or foreground[:, 0].any() or foreground[:, -1].any():
         flags.append('A predicted anatomical mask touches the panel boundary and may be clipped.')
     return {
@@ -162,14 +163,35 @@ def segment_unlabelled(pixels, checkpoint_path, pixel_spacing_xy=None):
         (100, 230, 160), (20, 20, 20),
     ], dtype=np.uint8)
     coloured_mask = mask_colours[restored]
-    quality = assess_prediction_quality(restored)
-    anatomy_counts = {ANATOMICAL_CHANNELS[str(i)]: counts[str(i)] for i in range(4)}
+    import os
+    mapping_file = os.getenv('ECHO_FETAL_DPC_MAPPING_MANIFEST')
+    mapping = ANATOMICAL_CHANNELS
+    if mapping_file:
+        import json
+        from .evaluate_chambers import verify_dpc_class_mapping
+        manifest_path = Path(mapping_file).expanduser()
+        evidence = json.loads(manifest_path.read_text())
+        if not evidence.get('labelled_evidence'):
+            raise ValueError('DPC mapping requires documented labelled evidence')
+        indices = verify_dpc_class_mapping(Path(checkpoint_path).expanduser(), manifest_path)
+        if set(indices.values()) != set(range(5)):
+            raise ValueError('DPC mapping must identify each anatomical class exactly once')
+        names = {index: name for name, index in REVIEWED_CLASS_MAPPING.items()}
+        mapping = {str(index): names[target] for index, target in indices.items()}
+    background = next(int(index) for index, name in mapping.items() if name == 'Background')
+    quality = assess_prediction_quality(restored, background)
+    anatomy_counts = {name: counts[index] for index, name in mapping.items() if name != 'Background'}
     calibrated_areas = None
-    if pixel_spacing_xy is not None:
-        calibrated_areas = calibrated_class_areas(counts, pixel_spacing_xy)
+    if pixel_spacing_xy is not None and quality['measurements_eligible']:
+        from .measurements import validated_spacing
+        sx, sy = validated_spacing({'mm_per_pixel_xy': pixel_spacing_xy})
+        calibrated_areas = {name: count * float(sx * sy) for name, count in anatomy_counts.items()}
     return {'labels': restored, 'output_shape': tuple(logits.shape),
             'channel_pixel_counts': counts,
-            'anatomical_channels': ANATOMICAL_CHANNELS,
+            'anatomical_channels': mapping,
+            'mapping_verified': bool(mapping_file),
+            'mapping_locked': bool(mapping_file),
+            'background_channel': background,
             'anatomical_pixel_counts': anatomy_counts,
             'area_ratios': same_frame_area_ratios(anatomy_counts, quality),
             'quality_control': quality,
@@ -182,7 +204,10 @@ def segment_unlabelled(pixels, checkpoint_path, pixel_spacing_xy=None):
                 'text_cleanup': text_cleanup,
                 'preprocessing': 'DPC-MSGATNet RGB, 224×224 nearest-neighbour resize, channel normalization to [-1,1]',
             },
-            'mapping_source': MAPPING_SOURCE,
+            'anatomical_masks': ({name: image_data_url((restored == int(index)).astype(np.uint8) * 255)
+                                  for index, name in mapping.items() if name != 'Background'}
+                                 if mapping_file and quality['measurements_eligible'] else {}),
+            'mapping_source': evidence['labelled_evidence'] if mapping_file else MAPPING_SOURCE,
             'status': 'published class order; per-image masks remain unverified'}
 
 

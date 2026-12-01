@@ -1,6 +1,8 @@
 """Gated research heatmap inference; never substitute an untrained checkpoint."""
+from functools import lru_cache
 import hashlib
 import json
+import math
 from pathlib import Path
 
 import numpy as np
@@ -10,7 +12,14 @@ import torch
 from .segmentation import UNet
 
 
-def predict_endpoints(pixels, manifest_path, view, measurement):
+@lru_cache(maxsize=2)
+def load_weights(weights, checksum, channels):
+    model = UNet(classes=channels)
+    model.load_state_dict(torch.load(weights, map_location='cpu', weights_only=True), strict=True)
+    return model.eval()
+
+
+def predict_endpoints(pixels, manifest_path, view, measurement, heatmap_cache=None):
     path = Path(manifest_path).expanduser()
     spec = json.loads(path.read_text())
     if spec.get('inference_enabled') is not True or not spec.get('reviewer'):
@@ -29,9 +38,18 @@ def predict_endpoints(pixels, manifest_path, view, measurement):
     names, size = spec['names'], int(spec['size'])
     if evaluation.get('names') != names or evaluation.get('size') != size:
         raise ValueError('Landmark evaluation preprocessing or channel mapping mismatch')
-    requested = [f'{view}/{measurement}/endpoint-{i}' for i in (1, 2)]
+    requested = [f'{view}/{measurement}/endpoint-{i}' for i in range(1, 4 if measurement == 'Cardiac axis angle' else 3)]
     if any(name not in names for name in requested):
         raise ValueError('Configured model does not support this view and measurement')
+    unit = 'degrees' if measurement == 'Cardiac axis angle' else 'mm'
+    metric = f'{view}/{measurement}'
+    criterion = (spec.get('max_measurement_mae') or {}).get(metric)
+    score = ((evaluation.get('per_measurement') or {}).get(metric) or {}).get(unit, {})
+    if (not isinstance(criterion, (int, float)) or not math.isfinite(criterion) or criterion <= 0
+            or score.get('count', 0) < max(1, int(spec.get('min_landmark_count', 1)))
+            or not isinstance(score.get('mae'), (int, float))
+            or not math.isfinite(score['mae']) or not 0 <= score['mae'] <= criterion):
+        raise ValueError(f'Matching held-out {unit} measurement accuracy criteria are required for {metric}')
     per_landmark = evaluation.get('per_landmark') or {}
     min_count = max(1, int(spec.get('min_landmark_count', 1)))
     max_error = float(spec.get('max_mean_error', 15.0))
@@ -40,7 +58,7 @@ def predict_endpoints(pixels, manifest_path, view, measurement):
         if metrics.get('count', 0) < min_count:
             raise ValueError(f'Insufficient held-out evaluation coverage for {name}')
         mean_error = metrics.get('mean_error')
-        if mean_error is None or mean_error > max_error:
+        if mean_error is None or not math.isfinite(mean_error) or not 0 <= mean_error <= max_error:
             raise ValueError(f'Landmark evaluation error exceeds threshold for {name}')
     array = np.asarray(pixels)
     if array.ndim != 2 or not array.size or not np.isfinite(array).all():
@@ -53,11 +71,14 @@ def predict_endpoints(pixels, manifest_path, view, measurement):
     left, top = (size-w)//2, (size-h)//2
     canvas = np.zeros((size, size), np.float32)
     canvas[top:top+h, left:left+w] = np.asarray(Image.fromarray(array.astype('uint8')).resize((w, h), Image.Resampling.BILINEAR), dtype=np.float32) / 255
-    model = UNet(classes=len(names))
-    model.load_state_dict(torch.load(weights, map_location='cpu', weights_only=True), strict=True)
-    model.eval()
-    with torch.inference_mode():
-        heatmaps = model(torch.from_numpy(canvas[None, None]))[0].numpy()
+    key = (checksum, size, tuple(names), hashlib.sha256(canvas.tobytes()).digest())
+    heatmaps = heatmap_cache.get(key) if heatmap_cache is not None else None
+    if heatmaps is None:
+        model = load_weights(weights, checksum, len(names))
+        with torch.inference_mode():
+            heatmaps = model(torch.from_numpy(canvas[None, None]))[0].numpy()
+        if heatmap_cache is not None:
+            heatmap_cache[key] = heatmaps
     if heatmaps.shape != (len(names), size, size) or not np.isfinite(heatmaps).all():
         raise ValueError('Invalid landmark model output')
     points = []
@@ -69,7 +90,7 @@ def predict_endpoints(pixels, manifest_path, view, measurement):
         if x in (0, w-1) or y in (0, h-1):
             raise ValueError('Landmark prediction touches the input boundary')
         points.append([min(width-1, round(x * width / w)), min(height-1, round(y * height / h))])
-    if points[0] == points[1]:
+    if len(set(map(tuple, points))) != len(points):
         raise ValueError('Landmark endpoints coincide')
     return {'points': points, 'model_version': spec.get('version', checksum),
             'checkpoint_sha256': checksum, 'verified': False, 'research_candidate': True}

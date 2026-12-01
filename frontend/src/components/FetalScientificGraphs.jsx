@@ -166,7 +166,11 @@ export default function FetalScientificGraphs({ image, axis, records, regions = 
     <div className="rounded-lg border border-slate-200 p-4">
       <h4 className="font-semibold">Cardiac axis</h4>
       {validAxis && <>{image && <img src={image.url} alt="Source ultrasound for cardiac axis" className="mt-2 max-h-56 max-w-full bg-slate-950 object-contain" />}<SourceReportedAxisChart measurement={axis} /></>}
-      {savedAxis.length > 0 && <><ScientificBarChart title="Landmark angle candidate" records={savedAxis} unit="degrees" sourceImage={image} /><p className="text-xs text-amber-800">Unsigned geometric angle; a clinical cardiac-axis convention has not been established.</p></>}
+      {savedAxis.length > 0 && <>{savedAxis.map((row, index) => <div key={row.measurement_id || index}>
+        <ScientificBarChart title="Landmark angle candidate" records={[row]} unit="degrees" sourceImage={image}
+          sourcePanel={regions.find(({ id }) => id === row.region_id)?.preview ? { url: regions.find(({ id }) => id === row.region_id).preview } : null} />
+        {row.overlay && <img src={row.overlay} alt="Predicted cardiac axis and reference lines" className="max-h-56"/>}
+      </div>)}<p className="text-xs text-amber-800">Unsigned geometric angle; a clinical cardiac-axis convention has not been established.</p></>}
       {!validAxis && !savedAxis.length && <p className="mt-2 text-sm text-slate-600">A readable source-reported cardiac axis or saved calibrated landmark angle is required for this graph.</p>}
     </div>
     {graphDefinitions.map((definition) => {
@@ -223,7 +227,12 @@ export default function FetalScientificGraphs({ image, axis, records, regions = 
           {!focus?.reference && focus?.status === 'Research inference complete' && focus.mask_relationship === 'contained' && <p className="mt-2 text-amber-800">FOCUS segmentation completed. Raw pixel counts are in developer diagnostics; physical areas require calibration.</p>}
         </div>}
         {groups.size ? [...groups.entries()].map(([key, group]) => <div key={key}>
-          {group[0].overlay && <img src={group[0].overlay} alt="Unverified FOCUS segmentation overlay" className="mt-3 max-h-56 max-w-full bg-black object-contain" />}
+          {group.filter((row, index) => row.overlay && (!segmentationMatchesPanel || row.overlay !== chamberSegmentation?.pair_overlays?.[definition.id])
+            && (row.points || index === 0)
+            && group.findIndex((other) => other.overlay === row.overlay) === index).map((row) =>
+            <img key={row.name} src={row.overlay}
+              alt={row.points ? `${row.name} predicted landmark lines` : definition.id === 'ratio' ? 'Unverified FOCUS segmentation overlay' : 'Measurement overlay'}
+              className="mt-3 max-h-56 max-w-full bg-black object-contain" />)}
           <ScientificBarChart title={definition.title} records={group} unit={group[0].unit} sourceImage={image} sourcePanel={regions.find(({ id }) => id === (group[0].region_id ?? group[0].panel_id))?.preview ? { url: regions.find(({ id }) => id === (group[0].region_id ?? group[0].panel_id)).preview } : null} />
           <p className="mt-1 text-xs text-slate-600">{[group[0].anatomical_view || 'View not recorded', group[0].cardiac_phase || 'Phase not recorded', group[0].method || 'Method not recorded', group[0].source].filter(Boolean).join(' · ')}</p>
           {definition.names.length > 1 && definition.names.filter((name) => !group.some((row) => row.name === name)).length > 0 && <p className="mt-1 text-xs text-slate-600">Additional comparable annotations may be needed for a full comparison.</p>}

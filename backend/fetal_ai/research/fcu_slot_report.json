@@ -1,0 +1,97 @@
+{
+  "task": "Predict numbered FCU image file slots; anatomy mapping unverified",
+  "anatomical_inference_enabled": false,
+  "split_unit": "sample folder; patient independence not established",
+  "split_counts": [
+    20,
+    5,
+    5
+  ],
+  "image_counts": [
+    100,
+    25,
+    25
+  ],
+  "classes": [
+    "slot_1",
+    "slot_2",
+    "slot_3",
+    "slot_4",
+    "slot_5"
+  ],
+  "dataset_doi": "10.5281/zenodo.18757737",
+  "dataset_md5": "77a29aba443b5c618a9953b079b822c1",
+  "history": [
+    {
+      "epoch": 1,
+      "train_loss": 1.6427801370620727,
+      "validation_slot_accuracy": 0.2800000011920929
+    },
+    {
+      "epoch": 2,
+      "train_loss": 1.2846418261528014,
+      "validation_slot_accuracy": 0.2800000011920929
+    },
+    {
+      "epoch": 3,
+      "train_loss": 0.8089581727981567,
+      "validation_slot_accuracy": 0.23999999463558197
+    },
+    {
+      "epoch": 4,
+      "train_loss": 0.5898940145969391,
+      "validation_slot_accuracy": 0.36000001430511475
+    },
+    {
+      "epoch": 5,
+      "train_loss": 0.3099052831530571,
+      "validation_slot_accuracy": 0.4399999976158142
+    }
+  ],
+  "best_validation_slot_accuracy": 0.4399999976158142,
+  "held_out_slot_accuracy": 0.47999998927116394,
+  "confusion_matrix": [
+    [
+      5,
+      0,
+      0,
+      0,
+      0
+    ],
+    [
+      2,
+      2,
+      0,
+      0,
+      1
+    ],
+    [
+      0,
+      0,
+      2,
+      1,
+      2
+    ],
+    [
+      2,
+      1,
+      0,
+      1,
+      1
+    ],
+    [
+      3,
+      0,
+      0,
+      0,
+      2
+    ]
+  ],
+  "limitations": [
+    "No expert view labels",
+    "No verified patient grouping",
+    "Small test set",
+    "Machine overlays may remain",
+    "Not a clinical or anatomical validation"
+  ]
+}

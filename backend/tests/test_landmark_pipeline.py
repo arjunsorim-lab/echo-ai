@@ -44,6 +44,45 @@ class LandmarkPipelineTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'review'):
                 LandmarkDataset(root, samples, ['synthetic-a'],32)[0]
 
+    def test_persisted_offset_panel_prediction_and_export(self):
+        import sqlite3
+        from fetal_ai import routes
+        source = np.arange(120).reshape(10, 12)
+        panel = {'id': 2, 'bounds': [4, 3, 5, 4]}
+        label, view = 'Mitral annulus', 'Four-chamber view'
+        def record(_):
+            conn = sqlite3.connect(':memory:')
+            conn.row_factory = sqlite3.Row
+            routes.init_tables(conn)
+            conn.execute('INSERT INTO fetal_ai_analysis (media_id, metadata_json, montage_json) VALUES (?, ?, ?)',
+                         (1, json.dumps({'width': 12, 'height': 10, 'spatial_regions': [
+                              {'bounds': [4, 3, 8, 6], 'mm_per_pixel_xy': [0.5, 1.0]}]}),
+                          json.dumps({'regions': [panel]})))
+            conn.commit()
+            return conn, {'id': 1, 'patient_id': 'software-fixture', 'visit_id': 'visit', 'url': '/uploads/synthetic.png'}, 'synthetic.png'
+        history = {'measurements': [{'measurement_id': 'm', 'result': {
+            'name': label, 'anatomical_view': view, 'region_id': 2, 'method': 'calibrated-distance',
+            'source': 'Manual landmarks in original image coordinates', 'points': [[5, 4], [7, 5]],
+        }}], 'reviews': [{'measurement_id': 'm', 'state': 'approved', 'reviewer': 'fixture'}]}
+        with patch.object(routes, 'record', side_effect=record), \
+             patch.object(routes, 'load_image', return_value=(source, {})), \
+             patch.object(routes, 'measurement_review_history', return_value={'data': history}), \
+             patch.dict('os.environ', {'ECHO_FETAL_LANDMARK_MANIFEST': 'fixture.json'}), \
+             patch('fetal_ai.landmark_inference.predict_endpoints', return_value={'points': [[1, 1], [3, 2]]}) as predict:
+            result = routes.predict_landmarks(1, routes.LandmarkPrediction(
+                label=label, anatomical_view=view, region_id=2))['data']
+            self.assertEqual(result['points'], [[5, 4], [7, 5]])
+            self.assertEqual(result['unit'], 'mm')
+            self.assertAlmostEqual(result['value'], np.sqrt(2))
+            from fetal_ai.image_processing import normalise
+            np.testing.assert_array_equal(predict.call_args.args[0],
+                (normalise(source[3:7, 4:9]) * 255).astype('uint8'))
+            export = routes.export_landmark_archive(1, 'fixture')
+        with zipfile.ZipFile(io.BytesIO(export.body)) as archive:
+            sample = json.loads(archive.read('dataset.json'))['samples'][0]
+            self.assertEqual(list(sample['landmarks'].values()), [[1, 1], [3, 2]])
+            self.assertEqual(Image.open(io.BytesIO(archive.read(sample['image']))).size, (5, 4))
+
     def test_export_contains_coordinate_aligned_image(self):
         from fetal_ai import routes
         manifest = {'samples': [{'image':'images/1.png'}], 'landmark_names': []}

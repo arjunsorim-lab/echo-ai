@@ -72,6 +72,12 @@ class Connection:
 
 class PersistenceIntegrationTests(unittest.TestCase):
     def test_confirmed_region_dispatches_to_gated_five_class_model(self):
+        self.check_four_chamber_dispatch(automatic=False)
+
+    def test_unique_source_label_selects_panel_automatically(self):
+        self.check_four_chamber_dispatch(automatic=True)
+
+    def check_four_chamber_dispatch(self, automatic):
         import numpy as np
         import sqlite3
 
@@ -98,9 +104,13 @@ class PersistenceIntegrationTests(unittest.TestCase):
         conn.row_factory = sqlite3.Row
         async def run():
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
-                response = await client.post('/api/fetal-ai/images/72/analyse?single_four_chamber=true&region_id=2')
+                query = '' if automatic else '?single_four_chamber=true&region_id=2'
+                response = await client.post('/api/fetal-ai/images/72/analyse' + query)
                 self.assertEqual(response.status_code, 200, response.text)
-                result = response.json()['data']['montage']['chamber_segmentation']
+                montage = response.json()['data']['montage']
+                self.assertEqual(montage.get('confirmed_four_chamber'), None if automatic else {
+                    'region_id': 2, 'bounds': [8, 8, 24, 24], 'source': 'manual confirmation'})
+                result = montage['chamber_segmentation']
                 self.assertEqual(result['model_name'], 'Synthetic test U-Net')
                 self.assertEqual(result['region_id'], 2)
                 self.assertEqual(result['bounds'], [8, 8, 24, 24])
@@ -114,7 +124,7 @@ class PersistenceIntegrationTests(unittest.TestCase):
         with patch.dict('os.environ', {'ECHO_FETAL_CHAMBER_MODEL_MANIFEST': '/test/model-manifest.json'}, clear=True), \
              patch('fetal_ai.routes.record', return_value=(conn, item, 'test.png')), \
              patch('fetal_ai.routes.load_image', return_value=(pixels, {'width': 40, 'height': 40, 'format': 'PNG'})), \
-             patch('fetal_ai.montage.analyse_montage', return_value={'version': 6, 'regions': [{'id': 2, 'bounds': [8, 8, 24, 24]}], 'measurements': []}), \
+             patch('fetal_ai.montage.analyse_montage', return_value={'version': 6, 'regions': [{'id': 2, 'bounds': [8, 8, 24, 24], 'view': 'Four-chamber view' if automatic else None}], 'measurements': []}), \
              patch('fetal_ai.inference.focus_segmentation', return_value={'status': 'not run'}), \
              patch('fetal_ai.chamber_segmentation.segment_reviewed_chambers', return_value=inference_result) as infer, \
              patch('fetal_ai.chamber_segmentation.segment_unlabelled', side_effect=AssertionError('DPC must not run')), \

@@ -9,7 +9,7 @@ from .image_processing import load_image
 router = APIRouter(prefix='/api/fetal-ai', tags=['fetal research'])
 VIEWS = ['Three-vessel view', 'Four-chamber view', 'Five-chamber view', 'Left ventricular outflow tract (LVOT)', 'Right ventricular outflow tract (RVOT)', 'Systemic veins', 'Ductal arch', 'Aortic arch', 'Venae cavae']
 
-from .montage import LABELS, LANDMARK_VIEWS
+from .montage import LABELS, LANDMARK_VIEWS, supported_landmarks
 
 VIEWS = list(dict.fromkeys(VIEWS + [label for _, label in LABELS]))
 
@@ -182,6 +182,7 @@ def get_analysis(media_id: int):
                         segmentation['calibrated_areas_mm2'] = None
                         segmentation['pair_overlays'] = {}
                         segmentation['anatomical_pixel_counts'] = {}
+                        segmentation['anatomical_masks'] = {}
                         segmentation['measurement_status'] = 'Mask rejected by reviewer'
                     if review.get('action') == 'identify' and review.get('classes'):
                         # Rebuild labels from the saved image-specific review after page refresh.
@@ -196,7 +197,7 @@ def get_analysis(media_id: int):
                         from .chamber_segmentation import same_frame_area_ratios, chamber_pair_overlay, assess_prediction_quality, assess_reviewed_prediction_quality
                         segmentation['quality_control'] = (assess_reviewed_prediction_quality(labels)
                             if segmentation.get('quality_control', {}).get('policy') == 'reviewed-five-class-unet-v1'
-                            else assess_prediction_quality(labels))
+                            else assess_prediction_quality(labels, segmentation.get('background_channel', 4)))
                         segmentation['anatomical_pixel_counts'] = {
                             name: int(np.count_nonzero(labels == int(index)))
                             for index, name in class_map.items() if name != 'Background'
@@ -376,7 +377,22 @@ def analyse(media_id: int, single_four_chamber: bool = False, region_id: int | N
                 stats = None
                 from .montage import analyse_montage
                 montage = analyse_montage(pixels)
-                stored = conn.execute('SELECT manual_view FROM fetal_ai_analysis WHERE media_id=?', (media_id,)).fetchone()
+                explicit_panel = single_four_chamber and region_id is not None
+                stored = conn.execute('SELECT manual_view, montage_json FROM fetal_ai_analysis WHERE media_id=?',
+                                      (media_id,)).fetchone()
+                previous = json.loads(stored['montage_json']) if stored and stored['montage_json'] else {}
+                confirmation = previous.get('confirmed_four_chamber')
+                restored = next((panel for panel in montage['regions']
+                                 if confirmation and panel['id'] == confirmation['region_id']
+                                 and panel['bounds'] == confirmation['bounds']), None)
+                if not single_four_chamber:
+                    candidates = [panel for panel in montage['regions'] if panel.get('view') == 'Four-chamber view']
+                    chosen = restored or (candidates[0] if len(candidates) == 1 else None)
+                    if chosen is not None:
+                        single_four_chamber = True
+                        region_id = chosen['id']
+                if restored is not None:
+                    montage['confirmed_four_chamber'] = confirmation
                 if single_four_chamber:
                     if region_id is not None:
                         selected_region = next((region for region in montage['regions'] if region['id'] == region_id), None)
@@ -386,6 +402,11 @@ def analyse(media_id: int, single_four_chamber: bool = False, region_id: int | N
                         frame = pixels[top:top + height, left:left + width]
                         if frame.size == 0:
                             raise HTTPException(422, 'Selected region has no image pixels')
+                        if explicit_panel:
+                            montage['confirmed_four_chamber'] = {
+                                'region_id': region_id, 'bounds': selected_region['bounds'],
+                                'source': 'manual confirmation',
+                            }
                     else:
                         if not stored or stored['manual_view'] != 'Four-chamber view':
                             raise HTTPException(422, 'Confirm that this is a single four-chamber frame first')
@@ -443,7 +464,7 @@ def analyse(media_id: int, single_four_chamber: bool = False, region_id: int | N
                             montage['chamber_segmentation'] = {'status': 'unavailable', 'reason': str(exc), 'verified': False}
                     elif checkpoint:
                         try:
-                            from .chamber_segmentation import segment_unlabelled, research_overlay
+                            from .chamber_segmentation import segment_unlabelled, research_overlay, chamber_pair_overlay
                             result = segment_unlabelled(frame, checkpoint, spacing_xy)
                             labels = result.pop('labels')
                             result['overlay'] = research_overlay(frame, labels)
@@ -462,6 +483,11 @@ def analyse(media_id: int, single_four_chamber: bool = False, region_id: int | N
                             result['mask_id'] = sha256(json.dumps(identity_payload).encode()).hexdigest()
                             result['verified'] = False
                             result['pair_overlays'] = {}
+                            if result.get('mapping_verified') and result['quality_control']['measurements_eligible']:
+                                result['pair_overlays'] = {
+                                    pair: chamber_pair_overlay(frame, labels, result['anatomical_channels'], pair)
+                                    for pair in ('ventricular-area', 'atrial-area')
+                                }
                             montage['chamber_segmentation'] = result
                         except (OSError, ValueError, ImportError, RuntimeError) as exc:
                             montage['chamber_segmentation'] = {'status': 'unavailable', 'reason': str(exc), 'verified': False}
@@ -484,6 +510,25 @@ def analyse(media_id: int, single_four_chamber: bool = False, region_id: int | N
                             output = BytesIO()
                             full_image.save(output, format='PNG')
                             montage['focus']['overlay'] = 'data:image/png;base64,' + base64.b64encode(output.getvalue()).decode()
+                configured = os.getenv('ECHO_FETAL_LANDMARK_MANIFEST')
+                if configured:
+                    automatic = montage['landmark_predictions'] = []
+                    unavailable = montage['landmark_unavailable'] = []
+                    heatmap_cache = {}
+                    for panel in montage['regions']:
+                        view = panel.get('view')
+                        if single_four_chamber and panel['id'] == region_id:
+                            view = 'Four-chamber view'
+                        for label in supported_landmarks(view):
+                            request = LandmarkPrediction(label=label, anatomical_view=view, region_id=panel['id'])
+                            try:
+                                result = predict_panel_measurement(
+                                    media_id, request, pixels, {'montage': montage, 'metadata': metadata}, configured, heatmap_cache)
+                            except HTTPException as exc:
+                                unavailable.append({'region_id': panel['id'], 'name': label, 'reason': exc.detail})
+                                continue
+                            if result['unit'] != 'pixels':
+                                automatic.append(result)
         except (ValueError, OSError, ImportError) as exc:
             raise HTTPException(422, 'Image could not be processed: ' + str(exc)) from exc
         conn.execute('''INSERT INTO fetal_ai_analysis (media_id, quality_json, metadata_json, montage_json) VALUES (?, ?, ?, ?)
@@ -556,7 +601,7 @@ def review_chamber_classes(media_id: int, body: ChamberClassReview, authorizatio
         from .chamber_segmentation import assess_prediction_quality, assess_reviewed_prediction_quality
         mask_quality = (assess_reviewed_prediction_quality(labels)
                         if quality.get('policy') == 'reviewed-five-class-unet-v1'
-                        else assess_prediction_quality(labels))
+                        else assess_prediction_quality(labels, segmentation.get('background_channel', 4)))
         if body.action == 'identify' and not mask_quality['measurements_eligible']:
             raise ValueError('This mask cannot be assigned to measurements: ' + ' '.join(mask_quality['flags']))
         counts = {name: int(np.count_nonzero(labels == index)) for name, index in body.classes.items()}
@@ -699,14 +744,29 @@ class LandmarkDistance(BaseModel):
 
 @router.post('/images/{media_id}/landmark-distance')
 def measure_landmarks(media_id: int, landmarks: LandmarkDistance, authorization: str | None = Header(None)):
-    from .measurements import cardiac_axis_degrees, distance_mm, distance_pixels, validated_spacing
-
     conn, item, _ = record(media_id)
     try:
         init_tables(conn)
         analysis = response(conn, item)
     finally:
         conn.close()
+
+    data = calculate_landmark_measurement(media_id, landmarks, analysis)
+    reason = landmarks.reason
+    if landmarks.model_version:
+        data['model_version'] = landmarks.model_version
+        if landmarks.checkpoint_sha256:
+            data['checkpoint_sha256'] = landmarks.checkpoint_sha256
+        data['source'] = 'Reviewed-checkpoint landmark prediction; unverified research candidate'
+        data['research_candidate'] = True
+        reason = reason or 'Model-generated candidate'
+    if isinstance(authorization, str) and authorization:
+        data = save_measurement_evidence(item, data, authorization, landmarks.supersedes, reason)
+    return {'success': True, 'data': data}
+
+
+def calculate_landmark_measurement(media_id, landmarks, analysis):
+    from .measurements import cardiac_axis_degrees, distance_mm, distance_pixels, validated_spacing
 
     points = (landmarks.start, landmarks.end)
     if landmarks.reference is not None:
@@ -769,17 +829,7 @@ def measure_landmarks(media_id: int, landmarks: LandmarkDistance, authorization:
         'research_candidate': unit == 'pixels', 'cardiac_phase': landmarks.cardiac_phase,
         'region_id': landmarks.region_id, 'anatomical_view': landmarks.anatomical_view,
     }
-    reason = landmarks.reason
-    if landmarks.model_version:
-        data['model_version'] = landmarks.model_version
-        if landmarks.checkpoint_sha256:
-            data['checkpoint_sha256'] = landmarks.checkpoint_sha256
-        data['source'] = 'Reviewed-checkpoint landmark prediction; unverified research candidate'
-        data['research_candidate'] = True
-        reason = reason or 'Model-generated candidate'
-    if isinstance(authorization, str) and authorization:
-        data = save_measurement_evidence(item, data, authorization, landmarks.supersedes, reason)
-    return {'success': True, 'data': data}
+    return data
 
 
 class ReviewSubmission(BaseModel):
@@ -1199,44 +1249,66 @@ class LandmarkPrediction(BaseModel):
 
 @router.post('/images/{media_id}/landmark-prediction')
 def predict_landmarks(media_id: int, body: LandmarkPrediction, authorization: str | None = Header(None)):
-    from .landmark_inference import predict_endpoints
-    from .image_processing import normalise
     configured = os.getenv('ECHO_FETAL_LANDMARK_MANIFEST')
     if not configured:
         raise HTTPException(503, 'No evaluated landmark checkpoint is configured')
-    if body.anatomical_view not in LANDMARK_VIEWS.get(body.label, ()):
-        raise HTTPException(422, 'Unsupported anatomical view for this measurement')
     conn, item, path = record(media_id)
-    conn.close()
-    pixels, _ = load_image(path)
-    panels = ((item.get('analysis') or {}).get('montage') or {}).get('regions', [])
-    if len(panels) > 1 and body.region_id is None:
-        raise HTTPException(422, 'Select an anatomical panel before predicting landmarks')
-    left, top = 0, 0
-    infer_pixels = pixels
-    if body.region_id is not None:
-        panel = next((p for p in panels if p['id'] == body.region_id), None)
-        if not panel:
-            raise HTTPException(422, 'Select an anatomical panel and view')
-        left, top, width, height = panel['bounds']
-        infer_pixels = pixels[top:top + height, left:left + width]
     try:
-        prediction = predict_endpoints((normalise(infer_pixels) * 255).astype('uint8'), configured,
-                                       body.anatomical_view, body.label)
-    except (OSError, ValueError, KeyError, RuntimeError) as exc:
-        raise HTTPException(422, str(exc)) from exc
-    if left or top:
-        prediction['points'] = [[px + left, py + top] for px, py in prediction['points']]
-    # Reuse bounds, panel, view and spatial-calibration checks before calculating.
-    request = LandmarkDistance(start=prediction['points'][0], end=prediction['points'][1],
-                               label=body.label, region_id=body.region_id,
-                               anatomical_view=body.anatomical_view, cardiac_phase=body.cardiac_phase)
-    result = measure_landmarks(media_id, request, None)['data']
-    result.update(prediction)
-    result['source'] = 'Reviewed-checkpoint landmark prediction; unverified research candidate'
+        init_tables(conn)
+        analysis = response(conn, item)
+    finally:
+        conn.close()
+    pixels, _ = load_image(path)
+    result = predict_panel_measurement(media_id, body, pixels, analysis, configured)
     if body.save:
         result = save_measurement_evidence(item, result, authorization, None, 'Model-generated candidate')
     return {'success': True, 'data': result}
+
+
+def predict_panel_measurement(media_id, body, pixels, analysis, configured, heatmap_cache=None):
+    from .image_processing import normalise
+
+    if body.anatomical_view not in LANDMARK_VIEWS.get(body.label, ()):
+        raise HTTPException(422, 'Unsupported anatomical view for this measurement')
+    panels = analysis['montage'].get('regions', [])
+    height, width = pixels.shape[:2]
+    left, top = 0, 0
+    if body.region_id is not None:
+        panel = next((panel for panel in panels if panel['id'] == body.region_id), None)
+        if panel is None:
+            raise HTTPException(422, 'Selected anatomical panel was not found')
+        left, top, width, height = panel['bounds']
+    elif len(panels) > 1:
+        raise HTTPException(422, 'Select an anatomical panel before predicting landmarks')
+    crop = pixels[top:top + height, left:left + width]
+    if left < 0 or top < 0 or not crop.size or crop.shape[:2] != (height, width):
+        raise HTTPException(422, 'Selected panel does not match the source image')
+    try:
+        from .landmark_inference import predict_endpoints
+        prediction = predict_endpoints((normalise(crop) * 255).astype('uint8'), configured,
+                                       body.anatomical_view, body.label, heatmap_cache)
+    except (OSError, ValueError, KeyError, RuntimeError, ImportError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+    local_points = prediction['points']
+    if not all(0 <= x < width and 0 <= y < height for x, y in local_points):
+        raise HTTPException(422, 'Predicted landmarks lie outside the selected panel')
+    points = [[x + left, y + top] for x, y in local_points]
+    request = LandmarkDistance(start=points[0], end=points[1],
+                               reference=points[2] if len(points) == 3 else None,
+                               label=body.label, region_id=body.region_id,
+                               anatomical_view=body.anatomical_view, cardiac_phase=body.cardiac_phase)
+    result = calculate_landmark_measurement(media_id, request, analysis)
+    from PIL import Image, ImageDraw
+    from .focus_preprocess import image_data_url
+    import numpy as np
+
+    overlay = Image.fromarray((normalise(crop) * 255).astype('uint8')).convert('RGB')
+    draw = ImageDraw.Draw(overlay)
+    for endpoint in local_points[1:]:
+        draw.line([tuple(local_points[0]), tuple(endpoint)], fill='#2dd4bf', width=2)
+    result.update(prediction, points=points, overlay=image_data_url(np.asarray(overlay), mode='RGB'))
+    result['source'] = 'Reviewed-checkpoint landmark prediction; unverified research candidate'
+    return result
 
 
 @router.get('/images/{media_id}/landmark-training/labels')
@@ -1249,8 +1321,12 @@ def export_landmark_labels(media_id: int, authorization: str | None = Header(Non
     decisions = {event['measurement_id']: event for event in history['reviews']}
     superseded = {entry.get('supersedes') for entry in entries}
     conn, item, _ = record(media_id)
-    conn.close()
-    panels = ((item.get('analysis') or {}).get('montage') or {}).get('regions', [])
+    try:
+        init_tables(conn)
+        analysis = response(conn, item)
+    finally:
+        conn.close()
+    panels = analysis['montage'].get('regions', [])
     group = sha256(str(item['patient_id']).encode()).hexdigest()
     samples = []
     landmark_names = set()
@@ -1291,6 +1367,8 @@ def export_landmark_labels(media_id: int, authorization: str | None = Header(Non
             'patient_group_id': group, 'review_status': 'approved',
             'reviewer': review['reviewer'], 'annotation_id': key,
             'anatomical_view': view, 'region_id': result.get('region_id'),
+            **({'spacing_xy_mm': result['calibration']['mm_per_pixel_xy']}
+               if (result.get('calibration') or {}).get('mm_per_pixel_xy') else {}),
         })
     return {'format_version': 1, 'landmark_names': sorted(landmark_names), 'samples': samples}
 
