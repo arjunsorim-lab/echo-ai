@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
-import { ArrowLeft, ArrowRight, CheckCircle2, FileDown, FileText, Mail, Plus, Printer, Save, Trash2 } from 'lucide-react'
-import { useSearchParams } from 'react-router-dom'
+import { Activity, ArrowLeft, ArrowRight, CheckCircle2, FileDown, FileText, Mail, Plus, Printer, Save, Trash2 } from 'lucide-react'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import { Field, FieldGrid, Section, Tabs, Workspace } from '../components/WorkspaceUI'
 import SearchableSelect from '../components/SearchableSelect'
 import FetalEchoTemplateReport from '../components/FetalEchoTemplateReport'
@@ -83,6 +83,7 @@ function calculateGAFromLmp(lmpStr, examDateStr) {
 }
 
 export default function ClinicalWorkspace({ initialType = 'Adult Echo' }) {
+  const navigate = useNavigate()
   const [params, setParams] = useSearchParams()
   const initialScanType = params.get('type') || initialType
   const [scanType, setScanType] = useState(initialScanType)
@@ -481,6 +482,21 @@ export default function ClinicalWorkspace({ initialType = 'Adult Echo' }) {
           <select className="field-control w-44" value={scanType} onChange={(e) => changeType(e.target.value)}>
             {Object.keys(tabsByType).map((type) => <option key={type}>{type}</option>)}
           </select>
+          {scanType === 'Fetal Echo' && (
+            <button
+              type="button"
+              className="primary-button"
+              disabled={!patientId}
+              onClick={() => {
+                const query = new URLSearchParams({ patientId: String(patientId) })
+                if (visitId) query.set('visitId', String(visitId))
+                navigate(`/fetal-growth-analysis/${encodeURIComponent(patientId)}?${query.toString()}`)
+              }}
+            >
+              <Activity className="h-4 w-4" />
+              Fetal Growth Analysis
+            </button>
+          )}
           <button className="primary-button" onClick={save} disabled={saving}>
             <Save className="h-4 w-4" />
             {saving ? 'Saving…' : 'Save report'}

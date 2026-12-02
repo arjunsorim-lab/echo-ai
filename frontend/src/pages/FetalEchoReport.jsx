@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import {
+  Activity,
   Cog,
   FileImage,
   FileText,
@@ -602,6 +603,24 @@ function FetalEchoReport() {
                 className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white shadow-sm transition hover:bg-emerald-700"
               >
                 ✓ Fill Normal Scan
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (!selectedPatientId) {
+                    setStatusMessage('Select a patient before opening fetal growth analysis.')
+                    return
+                  }
+                  const query = new URLSearchParams()
+                  query.set('patientId', selectedPatientId)
+                  if (selectedVisitId) query.set('visitId', selectedVisitId)
+                  if (savedScanId || scanId) query.set('scanId', savedScanId || scanId)
+                  navigate(`/fetal-growth-analysis/${encodeURIComponent(selectedPatientId)}?${query.toString()}`)
+                }}
+                className="primary-button"
+              >
+                <Activity className="h-4 w-4" />
+                Fetal Growth Analysis
               </button>
               <ToolbarButton icon={Save} label={isSaving ? 'Saving' : 'Save'} onClick={handleSave} />
               <ToolbarButton icon={Trash2} label="Delete" />

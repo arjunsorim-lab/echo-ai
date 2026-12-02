@@ -498,6 +498,80 @@ def init_db():
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     ''')
+
+    # 13. Fetal growth module (additive, non-destructive migrations)
+    c.execute('''
+        CREATE TABLE IF NOT EXISTS fetal_pregnancies (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            patient_id INTEGER NOT NULL,
+            fetus_id TEXT NOT NULL DEFAULT '1',
+            label TEXT,
+            confirmed BOOLEAN DEFAULT 0,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (patient_id) REFERENCES patients(id)
+        )
+    ''')
+    c.execute('''
+        CREATE TABLE IF NOT EXISTS fetal_growth_documents (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            pregnancy_id INTEGER NOT NULL,
+            patient_id INTEGER NOT NULL,
+            fetus_id TEXT NOT NULL,
+            scan_id INTEGER,
+            filename TEXT NOT NULL,
+            sha256 TEXT NOT NULL,
+            private_path TEXT NOT NULL,
+            page_count INTEGER,
+            document_format TEXT,
+            processing_status TEXT DEFAULT 'processed',
+            extraction_method TEXT,
+            error TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(pregnancy_id, sha256),
+            FOREIGN KEY (pregnancy_id) REFERENCES fetal_pregnancies(id)
+        )
+    ''')
+    c.execute('''
+        CREATE TABLE IF NOT EXISTS fetal_growth_measurements (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            patient_id INTEGER NOT NULL,
+            pregnancy_id INTEGER NOT NULL,
+            fetus_id TEXT NOT NULL,
+            scan_id INTEGER,
+            document_id INTEGER NOT NULL,
+            examination_date TEXT,
+            gestational_weeks INTEGER,
+            gestational_days INTEGER,
+            gestational_decimal REAL,
+            measurement_name TEXT NOT NULL,
+            numerical_value REAL,
+            unit TEXT,
+            reported_percentile REAL,
+            source_page INTEGER,
+            source_evidence TEXT,
+            extraction_method TEXT,
+            review_status TEXT DEFAULT 'pending',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(pregnancy_id, fetus_id, document_id, examination_date, measurement_name, source_page)
+        )
+    ''')
+    c.execute('''
+        CREATE TABLE IF NOT EXISTS fetal_growth_findings (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            patient_id INTEGER NOT NULL,
+            pregnancy_id INTEGER NOT NULL,
+            fetus_id TEXT NOT NULL,
+            document_id INTEGER NOT NULL,
+            finding_type TEXT NOT NULL,
+            finding_text TEXT NOT NULL,
+            source_page INTEGER,
+            source_evidence TEXT,
+            extraction_method TEXT,
+            review_status TEXT DEFAULT 'pending',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
     
     conn.commit()
     conn.close()
@@ -1470,6 +1544,13 @@ async def upload_media(file: UploadFile = File(...)):
         raise HTTPException(status_code=500, detail=f"Upload failed: {str(e)}")
 
 app.mount('/uploads', StaticFiles(directory=UPLOADS_DIR, check_dir=False), name='uploads')
+
+try:
+    from routes.fetal_growth import router as fetal_growth_router
+except ImportError:
+    from backend.routes.fetal_growth import router as fetal_growth_router
+
+app.include_router(fetal_growth_router)
 
 @app.get('/{full_path:path}', include_in_schema=False)
 def serve_frontend(full_path: str):

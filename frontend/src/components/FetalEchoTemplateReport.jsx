@@ -21,6 +21,11 @@ export default function FetalEchoTemplateReport({
   const d = report || data || {}
 
   // Helper resolvers
+  const isRenderableValue = (value) => {
+    if (typeof value === 'string') return value.trim() !== ''
+    return typeof value === 'number' || typeof value === 'boolean'
+  }
+
   const resolve = (...keys) => {
     for (const key of keys) {
       if (!key) continue
@@ -30,8 +35,8 @@ export default function FetalEchoTemplateReport({
         for (const p of parts) {
           cur = cur?.[p]
         }
-        if (cur !== undefined && cur !== null && String(cur).trim() !== '') return cur
-      } else if (d[key] !== undefined && d[key] !== null && String(d[key]).trim() !== '') {
+        if (isRenderableValue(cur)) return cur
+      } else if (isRenderableValue(d[key])) {
         return d[key]
       }
     }

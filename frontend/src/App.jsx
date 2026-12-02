@@ -19,6 +19,7 @@ import Administration from './pages/Administration'
 import Settings from './pages/Settings'
 import Home from './pages/Home'
 import FetalEchoReport from './pages/FetalEchoReport'
+import FetalGrowthAnalysis from './pages/FetalGrowthAnalysis'
 import AdultEchoReport from './pages/AdultEchoReport'
 import PediatricEchoReport from './pages/PediatricEchoReport'
 import EchoScan from './pages/EchoScan'
@@ -115,6 +116,9 @@ function App() {
         } />
         <Route path="/fetal-echo-report/:scanId" element={
           <ClinicalPage><FetalEchoReport /></ClinicalPage>
+        } />
+        <Route path="/fetal-growth-analysis/:patientId" element={
+          <ClinicalPage><FetalGrowthAnalysis /></ClinicalPage>
         } />
         <Route path="/adult-echo-report" element={
           <ClinicalPage><AdultEchoReport /></ClinicalPage>

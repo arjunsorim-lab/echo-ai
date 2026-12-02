@@ -1,0 +1,18 @@
+import api from './axios'
+
+export const fetalGrowthService = {
+  createPregnancy: (payload) => api.post('/fetal-growth/pregnancies', payload).then((r) => r.data),
+  getPregnancies: (patientId) => api.get(`/fetal-growth/patients/${patientId}/pregnancies`).then((r) => r.data),
+  uploadDocuments: (pregnancyId, files, scanId) => {
+    const form = new FormData()
+    files.forEach((file) => form.append('files', file))
+    if (scanId) form.append('scan_id', scanId)
+    return api.post(`/fetal-growth/pregnancies/${pregnancyId}/upload`, form, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+    }).then((r) => r.data)
+  },
+  getMeasurements: (pregnancyId) => api.get(`/fetal-growth/pregnancies/${pregnancyId}/measurements`).then((r) => r.data),
+  getAnalysis: (pregnancyId) => api.get(`/fetal-growth/pregnancies/${pregnancyId}/analysis`).then((r) => r.data),
+  getDocuments: (pregnancyId) => api.get(`/fetal-growth/pregnancies/${pregnancyId}/documents`).then((r) => r.data),
+  updateMeasurement: (measurementId, payload) => api.patch(`/fetal-growth/measurements/${measurementId}`, payload).then((r) => r.data),
+}
