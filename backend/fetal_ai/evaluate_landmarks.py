@@ -1,5 +1,5 @@
 """Evaluate landmark heatmaps against a held-out patient split."""
-import hashlib
+from collections import defaultdict
 import argparse
 import json
 from pathlib import Path
@@ -8,12 +8,22 @@ from PIL import Image
 import torch
 from .landmark_training import LandmarkDataset
 from .segmentation import UNet
+from .chamber_training import split_by_patient
+from .landmark_inference import decode_landmarks
+from .model_evidence import dataset_fingerprint, sha256_file
 
 
 def evaluate(dataset, model_dir):
     root, output = Path(dataset), Path(model_dir)
     metadata = json.loads((output / 'training.json').read_text())
     names, size = metadata['names'], metadata['size']
+    manifest = root / 'dataset.json'
+    data = json.loads(manifest.read_text())
+    dataset_hash = dataset_fingerprint(manifest, data['samples'])
+    checkpoint_hash = sha256_file(output / 'landmark-unet.pt')
+    if (dataset_hash != metadata.get('dataset_sha256') or checkpoint_hash != metadata.get('sha256')
+            or names != data.get('landmark_names') or split_by_patient(data['samples']) != metadata['splits']):
+        raise ValueError('Landmark training dataset, checkpoint or patient split does not match')
     samples = [row for row in metadata['splits'] if row['split'] == 'test']
     if not samples:
         raise ValueError('Held-out patient split is empty')
@@ -21,66 +31,73 @@ def evaluate(dataset, model_dir):
     model = UNet(classes=len(names))
     model.load_state_dict(torch.load(output / 'landmark-unet.pt', map_location='cpu', weights_only=True), strict=True)
     model.eval()
-    errors = {name: [] for name in names}
-    measurement_errors = {}
+    observations = defaultdict(list)
     with torch.inference_mode():
         for index, sample in enumerate(samples):
             image, _, present = inputs[index]
             logits = model(image.unsqueeze(0))[0].numpy()
             with Image.open(root / sample['image']) as source:
                 width, height = source.size
-            predictions = {}
             scale = min(size / width, size / height)
             w, h = max(1, round(width * scale)), max(1, round(height * scale))
-            left, top = (size-w)//2, (size-h)//2
+            bounds = ((size-w)//2, (size-h)//2, w, h)
+            patient = sample['patient_group_id']
+            truth = sample['landmarks']
             for channel, name in enumerate(names):
-                if not present[channel]:
-                    continue
-                y, x = np.unravel_index(np.argmax(logits[channel, top:top+h, left:left+w]), (h, w))
-                point = np.array([x * width / w, y * height / h])
-                predictions[name] = point
-                errors[name].append(float(np.linalg.norm(point - np.asarray(sample['landmarks'][name]))))
-            for name in predictions:
+                if present[channel]:
+                    error = None
+                    try:
+                        point, = decode_landmarks(logits, names, [name], bounds, (width, height))
+                        error = float(np.linalg.norm(np.asarray(point) - truth[name]))
+                    except ValueError:
+                        pass
+                    observations[(name, 'source pixels')].append((patient, error))
+            for name in names:
                 if not name.endswith('/endpoint-1'):
                     continue
                 metric = name.removesuffix('/endpoint-1')
-                is_axis = metric.endswith('/Cardiac axis angle')
-                keys = [f'{metric}/endpoint-{i}' for i in range(1, 4 if is_axis else 3)]
-                if not all(key in predictions for key in keys):
+                axis = metric.endswith('/Cardiac axis angle')
+                keys = [f'{metric}/endpoint-{i}' for i in range(1, 4 if axis else 3)]
+                if not all(truth.get(key) is not None for key in keys):
                     continue
-                expected = np.asarray([sample['landmarks'][key] for key in keys])
-                predicted = np.asarray([predictions[key] for key in keys])
-                spacing = np.asarray(sample.get('spacing_xy_mm', [1, 1]), dtype=float)
-                if spacing.shape != (2,) or not np.isfinite(spacing).all() or np.any(spacing <= 0):
-                    continue
-                if is_axis:
-                    if 'spacing_xy_mm' not in sample:
-                        continue
-                    from .measurements import cardiac_axis_degrees
-                    def angle(points):
-                        delta = (points[1:] - points[0]) * spacing * [1, -1]
-                        return abs(cardiac_axis_degrees(*delta))
-                    try:
-                        error = abs(angle(predicted) - angle(expected))
-                    except ValueError:
-                        continue
-                    unit = 'degrees'
-                else:
-                    error = abs(np.linalg.norm((predicted[1] - predicted[0]) * spacing)
-                                - np.linalg.norm((expected[1] - expected[0]) * spacing))
-                    unit = 'mm' if 'spacing_xy_mm' in sample else 'pixels'
-                measurement_errors.setdefault(metric, {}).setdefault(unit, []).append(float(error))
-    dataset_file = root / 'dataset.json' if (root / 'dataset.json').exists() else root / 'labels.json'
-    dataset_sha256 = hashlib.sha256(dataset_file.read_bytes()).hexdigest() if dataset_file.exists() else None
-    report = {'sha256': hashlib.sha256((output / 'landmark-unet.pt').read_bytes()).hexdigest(),
-              'dataset_sha256': dataset_sha256,
-              'names': names, 'size': size, 'split': 'test', 'unit': 'source pixels', 'research_only': True,
+                spacing = sample.get('spacing_xy_mm')
+                unit = 'degrees' if axis else 'mm' if spacing is not None else 'pixels'
+                error = None
+                try:
+                    from .measurements import cardiac_axis_degrees, validated_spacing
+                    if axis or spacing is not None:
+                        spacing = validated_spacing({'mm_per_pixel_xy': spacing})
+                    else:
+                        spacing = np.ones(2)
+                    predicted = decode_landmarks(logits, names, keys, bounds, (width, height))
+                    expected = [truth[key] for key in keys]
+                    def measure(points):
+                        delta = (np.asarray(points[1:]) - points[0]) * spacing
+                        return abs(cardiac_axis_degrees(*(delta * [1, -1]))) if axis else np.linalg.norm(delta[0])
+                    error = float(abs(measure(predicted) - measure(expected)))
+                except (ValueError, TypeError):
+                    pass
+                observations[(metric, unit)].append((patient, error))
+
+    def summary(values, unit):
+        valid = [(patient, value) for patient, value in values if value is not None and np.isfinite(value)]
+        mean = float(np.mean([value for _, value in valid])) if valid else None
+        return {'attempted': len(values), 'valid': len(valid), 'failed': len(values) - len(valid),
+                'coverage': len(valid) / len(values) if values else 0,
+                'patient_count': len({patient for patient, _ in values}),
+                'valid_patient_count': len({patient for patient, _ in valid}),
+                'count': len(valid), 'mae': mean, 'mean_error': mean, 'unit': unit}
+
+    per_measurement = {}
+    for (metric, unit), values in observations.items():
+        if unit != 'source pixels':
+            per_measurement.setdefault(metric, {})[unit] = summary(values, unit)
+    report = {'sha256': checkpoint_hash, 'dataset_sha256': dataset_hash,
+              'names': names, 'size': size, 'split': 'test', 'research_only': True,
               'patient_count': len({row['patient_group_id'] for row in samples}),
-              'per_measurement': {metric: {unit: {'count': len(values), 'mae': float(np.mean(values))}
-                                           for unit, values in by_unit.items()}
-                                  for metric, by_unit in measurement_errors.items()},
-              'per_landmark': {name: {'count': len(values), 'mean_error': float(np.mean(values)) if values else None}
-                               for name, values in errors.items()}}
+              'per_measurement': per_measurement,
+              'per_landmark': {name: summary(observations[(name, 'source pixels')], 'source pixels')
+                               for name in names}}
     (output / 'landmark-evaluation.json').write_text(json.dumps(report, indent=2))
     return report
 

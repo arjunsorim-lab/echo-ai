@@ -58,7 +58,7 @@ export function SourceReportedAxisChart({ measurement }) {
 export default function ScientificBarChart({ title, records, unit, sourceImage, sourcePanel }) {
   // Only show calibrated physical measures or supported same-frame ratios.
   // Pixel counts remain internal diagnostics and never become graph bars.
-  const values = records.filter((row) => row.decision?.state !== 'rejected' && !row.quality_flags?.length && (row.calibration || (unit === 'ratio' && (row.model_candidate || row.contours || row.annotation_coordinates)) || (unit === '%' && (row.contours || row.model_candidate || row.annotation_coordinates)) || (['pixels', 'pixels²'].includes(unit) && row.research_candidate === true && Boolean(row.points || row.contours || row.annotation_coordinates))) && Number.isFinite(row.value) && row.value > 0 && row.unit === unit)
+  const values = records.filter((row) => row.decision?.state !== 'rejected' && !row.quality_flags?.length && (row.calibration || (unit === 'ratio' && (row.model_candidate || row.contours || row.annotation_coordinates)) || (unit === '%' && (row.contours || row.model_candidate || row.annotation_coordinates)) || (['pixels', 'pixels²'].includes(unit) && row.research_candidate === true && Boolean(row.points || row.contours || row.annotation_coordinates))) && Number.isFinite(row.value) && (unit === 'degrees' ? row.value >= 0 && row.value <= 180 : row.value > 0) && row.unit === unit)
     .map((row) => ({ name: row.name, rows: [row], mean: row.value, standardDeviation: null }))
   if (!values.length) return null
 

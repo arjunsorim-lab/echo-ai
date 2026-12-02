@@ -96,6 +96,11 @@ class TrainingDataTests(unittest.TestCase):
                         "samples": samples}
             path = Path(folder) / "dataset.json"
             path.write_text(json.dumps(manifest))
+            mask_path = Path(folder) / samples[0]["mask"]
+            with Image.open(mask_path) as image:
+                indexed_mask = image.copy()
+            indexed_mask.putpalette([10, 40, 200] * 256)
+            indexed_mask.save(mask_path)
             loaded = load_annotation_manifest(path)
             item = ChamberMaskDataset(loaded["samples"], folder, 64)[0]
             self.assertEqual(tuple(item["image"].shape), (1, 64, 64))
@@ -138,16 +143,24 @@ class TrainingDataTests(unittest.TestCase):
             root = Path(folder)
             samples = [self._make_sample(root, index, f"synthetic-patient-{index}")
                        for index in range(12)]
-            (root / "dataset.json").write_text(json.dumps({
+            dataset_path = root / "dataset.json"
+            dataset = {
                 "format_version": 1, "dataset": "FOCUS", "license": "CC-BY-4.0",
                 "class_mapping": CLASS_MAPPING, "class_mapping_verified": True,
                 "samples": samples,
-            }))
+            }
+            dataset_path.write_text(json.dumps(dataset))
             output = root / "run"
-            manifest = train(Namespace(
+            args = Namespace(
                 seed=7, device="cpu", dataset=root, output=output, image_size=32,
                 batch_size=4, learning_rate=0.0005, epochs=1,
-            ))
+            )
+            with self.assertRaisesRegex(ValueError, "documented patient grouping"):
+                train(args)
+            dataset["patient_grouping"] = {"archive_md5": "6dbe819b119b58765e71b83a2d3c871f",
+                                           "verified_by": "synthetic-test", "evidence_reference": "synthetic fixture"}
+            dataset_path.write_text(json.dumps(dataset))
+            manifest = train(args)
             manifest_path = output / "model-manifest.json"
             self.assertFalse(manifest["inference_enabled"])
             self.assertTrue((output / "chamber-unet5.pth").is_file())

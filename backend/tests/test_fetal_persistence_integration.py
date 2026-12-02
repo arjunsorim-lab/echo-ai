@@ -209,7 +209,9 @@ class PersistenceIntegrationTests(unittest.TestCase):
                 image_data = io.BytesIO(); PILImage.fromarray(source_pixels).save(image_data, format='PNG')
                 archive.writestr('testing/images/001.png', image_data.getvalue())
             with patch.dict('os.environ', {'ECHO_FETAL_REVIEWERS': json.dumps(reviewers),
-                                           'ECHO_FOCUS_DATASET_ARCHIVE': str(archive_path)}), \
+                                           'ECHO_FOCUS_DATASET_ARCHIVE': str(archive_path),
+                                           'ECHO_FOCUS_REVIEW_DB': str(Path(folder) / 'review.sqlite3')}), \
+                 patch('fetal_ai.focus_review.patient_groups', return_value=({'testing/images/001.png': 'synthetic-group'}, {})), \
                  patch('fetal_ai.routes.record', return_value=(Connection(), item, 'synthetic.png')), \
                  patch('fetal_ai.routes.init_tables'), patch('fetal_ai.routes.response', return_value=analysis), \
                  patch('fetal_ai.image_processing.load_image', return_value=(source_pixels.astype(np.float32),
@@ -221,18 +223,25 @@ class PersistenceIntegrationTests(unittest.TestCase):
         import base64
         import numpy as np
         from PIL import Image
+        from fetal_ai.chamber_segmentation import assess_prediction_quality
         app = FastAPI()
         app.include_router(router)
         store = SimpleNamespace(media=MemoryMedia())
         item = {'id': 7, 'patient_id': 'patient', 'visit_id': 'visit'}
         buf = io.BytesIO()
-        label_fixture = np.full((8, 8), 4, dtype=np.uint8)
-        label_fixture[2, 2], label_fixture[2, 3] = 0, 1
-        label_fixture[3, 2], label_fixture[3, 3] = 2, 3
+        # Reproduce the observed DPC case: every edge pixel has ID 0,
+        # but the unverified default interprets class 4 as background.
+        label_fixture = np.zeros((8, 8), dtype=np.uint8)
+        label_fixture[2, 2], label_fixture[2, 3] = 1, 2
+        label_fixture[3, 2], label_fixture[3, 3] = 3, 4
         Image.fromarray(label_fixture).save(buf, format='PNG')
-        analysis = {'montage': {'chamber_segmentation': {'label_map': base64.b64encode(buf.getvalue()).decode(), 'mask_id': 'synthetic-mask', 'region_id': 2, 'version': 'synthetic'}}, 'measurements': []}
+        analysis = {'montage': {'chamber_segmentation': {
+            'label_map': base64.b64encode(buf.getvalue()).decode(), 'mask_id': 'synthetic-mask',
+            'region_id': 2, 'version': 'synthetic', 'background_channel': 4,
+            'quality_control': assess_prediction_quality(label_fixture, 4),
+        }}, 'measurements': []}
         reviewers = {'clinician': hashlib.sha256(b'test-token').hexdigest()}
-        classes = {'Background': 4, 'Left ventricle': 1, 'Right ventricle': 2, 'Left atrium': 3, 'Right atrium': 0}
+        classes = {'Background': 0, 'Left ventricle': 1, 'Right ventricle': 2, 'Left atrium': 3, 'Right atrium': 4}
         async def run():
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
                 base = '/api/fetal-ai/images/7'
@@ -242,9 +251,9 @@ class PersistenceIntegrationTests(unittest.TestCase):
                 await client.put(base + '/fetus', headers=auth, json={'pregnancy': 'P', 'fetus': 'A', 'reason': 'test'})
                 invalid = {**classes, 'Right atrium': 1}
                 self.assertEqual((await client.post(base + '/chamber-classes/review', headers=auth, json={**body, 'classes': invalid})).status_code, 422)
-                bad_labels = np.zeros((10, 10), dtype=np.uint8)
-                bad_labels[2, 2], bad_labels[2, 3] = 1, 2
-                bad_labels[3, 2], bad_labels[3, 3] = 3, 4
+                self.assertFalse(analysis['montage']['chamber_segmentation']['quality_control']['measurements_eligible'])
+                bad_labels = label_fixture.copy()
+                bad_labels[0, 0] = 1  # A genuine foreground edge still fails QC.
                 bad_file = io.BytesIO()
                 Image.fromarray(bad_labels).save(bad_file, format='PNG')
                 analysis['montage']['chamber_segmentation']['label_map'] = base64.b64encode(bad_file.getvalue()).decode()
@@ -253,6 +262,8 @@ class PersistenceIntegrationTests(unittest.TestCase):
                 result = await client.post(base + '/chamber-classes/review', headers=auth, json=body)
                 self.assertEqual(result.status_code, 200, result.text)
                 refreshed = (await client.get(base)).json()['data']['montage']['chamber_segmentation']
+                self.assertEqual(refreshed['background_channel'], 0)
+                self.assertTrue(refreshed['quality_control']['measurements_eligible'])
                 self.assertEqual(refreshed['anatomical_channels']['1'], 'Left ventricle')
                 self.assertEqual(refreshed['anatomical_pixel_counts']['Left ventricle'], 1)
                 self.assertEqual(set(refreshed['pair_overlays']), {'ventricular-area', 'atrial-area'})
@@ -261,7 +272,7 @@ class PersistenceIntegrationTests(unittest.TestCase):
                 rows = (await client.get(base + '/scientific-dataset')).json()['data']
                 self.assertEqual(len(rows), 4)
                 self.assertTrue(all(row['value'] == 1 and row['unit'] == 'pixels²' and not row['verified'] for row in rows))
-                corrected_classes = {'Background': 4, 'Left ventricle': 2, 'Right ventricle': 1, 'Left atrium': 3, 'Right atrium': 0}
+                corrected_classes = {**classes, 'Left ventricle': 2, 'Right ventricle': 1}
                 corrected = await client.post(base + '/chamber-classes/review', headers=auth,
                                               json={**body, 'classes': corrected_classes, 'reason': 'corrected synthetic review'})
                 self.assertEqual(corrected.status_code, 200, corrected.text)

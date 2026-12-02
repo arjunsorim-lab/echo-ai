@@ -318,6 +318,16 @@ def _load_reviewed_model(manifest_path, manifest_digest):
     if (report.get('split') != 'test' or report.get('inference_eligible') is not True
             or report.get('class_mapping') != CLASS_MAPPING or int(report.get('patient_count', 0)) < 10):
         raise ValueError('Independent test report does not meet the chamber inference gate')
+    from .model_evidence import chamber_protocol_passes, sha256_file
+    chambers = [name for name in CLASS_MAPPING if name != 'Background']
+    hashes = ('dataset_sha256', 'checkpoint_sha256', 'patient_split_sha256')
+    if (any(not manifest.get(key) or manifest[key] != report.get(key) for key in hashes)
+            or not chamber_protocol_passes(report.get('acceptance_protocol'), report, chambers)
+            or not report.get('paired_comparison_passed', True)):
+        raise ValueError('Chamber evaluation provenance or reviewed acceptance protocol did not pass')
+    split_path = manifest_path.parent / manifest.get('patient_split_file', '')
+    if not split_path.is_file() or sha256_file(split_path) != report['patient_split_sha256']:
+        raise ValueError('Chamber patient split file is missing or its checksum does not match')
     checkpoint = manifest_path.parent / manifest.get('checkpoint', '')
     if not checkpoint.is_file() or hashlib.sha256(checkpoint.read_bytes()).hexdigest() != manifest.get('checkpoint_sha256'):
         raise ValueError('Chamber checkpoint is missing or its SHA-256 does not match the manifest')

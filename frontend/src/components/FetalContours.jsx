@@ -2,23 +2,29 @@ import { useState } from 'react'
 import { workspaceService } from '../api/workspaceService'
 import { Section } from './WorkspaceUI'
 
-export default function FetalContours({ image, metadata, panel, anatomicalView, onMeasurement, onInvalidate, onResult, onSaved, chamberPair, pairTitle }) {
-  const [target, setTarget] = useState(chamberPair?.[0] || 'heart')
-  const [cardiacPhase, setCardiacPhase] = useState('')
-  const [contours, setContours] = useState({ heart: [], thorax: [], 'Left ventricle': [], 'Right ventricle': [], 'Left atrium': [], 'Right atrium': [] })
+export default function FetalContours({ image, metadata, panel, anatomicalView, onMeasurement, onInvalidate, onResult, onSaved, chamberPair, pairTitle, researchSource, reviewToken, onResearchBusy }) {
+  const initial = researchSource?.history?.at(-1)
+  const [target, setTarget] = useState(researchSource ? 'Left ventricle' : chamberPair?.[0] || 'heart')
+  const [cardiacPhase, setCardiacPhase] = useState(initial?.cardiac_phase === 'unknown' ? '' : initial?.cardiac_phase || '')
+  const [contours, setContours] = useState({ heart: [], thorax: [], 'Left ventricle': [], 'Right ventricle': [], 'Left atrium': [], 'Right atrium': [], ...initial?.contours })
   const [result, setResult] = useState(null)
   const [error, setError] = useState('')
-  const [token, setToken] = useState('')
+  const [localToken, setToken] = useState('')
+  const token = researchSource ? reviewToken : localToken
   const [saved, setSaved] = useState(false)
   const [busy, setBusy] = useState(false)
   const [editingPoint, setEditingPoint] = useState(null)
   const [sourceImageId, setSourceImageId] = useState('')
-  const [focusSourceConfirmed, setFocusSourceConfirmed] = useState(false)
+  const [focusSourceConfirmed, setFocusSourceConfirmed] = useState(Boolean(initial?.mask_preview))
   const [annotationReason, setAnnotationReason] = useState('')
-  const [annotationHistory, setAnnotationHistory] = useState([])
-  const [trainingAnnotation, setTrainingAnnotation] = useState(null)
+  const [annotationHistory, setAnnotationHistory] = useState(researchSource?.history || [])
+  const [trainingAnnotation, setTrainingAnnotation] = useState(initial ? { ...initial, review: initial.decisions.at(-1), current: true } : null)
   const [annotationMessage, setAnnotationMessage] = useState('')
   const chamberNames = ['Left ventricle', 'Right ventricle', 'Left atrium', 'Right atrium']
+  const researchDirty = researchSource && trainingAnnotation?.mask_preview && (
+    chamberNames.some((name) => JSON.stringify(contours[name]) !== JSON.stringify(trainingAnnotation.contours[name]))
+    || (cardiacPhase || 'unknown') !== trainingAnnotation.cardiac_phase
+  )
   const pairRatioName = chamberPair?.[0] === 'Left ventricle' ? 'LV/RV area ratio' : 'LA/RA area ratio'
   if (!metadata?.width || !metadata?.height || (!metadata?.spatial_regions?.length && !['JPEG', 'PNG'].includes(metadata?.format))) return null
 
@@ -132,9 +138,10 @@ export default function FetalContours({ image, metadata, panel, anatomicalView, 
 
   async function saveTrainingAnnotation() {
     setBusy(true)
+    onResearchBusy?.(true)
     setAnnotationMessage('')
     try {
-      const result = await workspaceService.saveChamberAnnotation(image.id, {
+      const body = {
         region_id: panel?.id,
         anatomical_view: 'Four-chamber view',
         cardiac_phase: cardiacPhase || 'unknown',
@@ -144,38 +151,50 @@ export default function FetalContours({ image, metadata, panel, anatomicalView, 
         source_image_id: sourceImageId.trim(),
         reason: annotationReason.trim(),
         supersedes: trainingAnnotation?.annotation_id || null,
-      }, token)
-      const saved = { ...result.data, current: true }
+      }
+      const data = researchSource
+        ? await workspaceService.saveFocusReviewSource(token, researchSource.source_image_id, {
+          contours: body.contours, anatomical_view: body.anatomical_view, cardiac_phase: body.cardiac_phase,
+          reason: body.reason, supersedes: body.supersedes,
+        })
+        : (await workspaceService.saveChamberAnnotation(image.id, body, token)).data
+      const saved = { ...data, current: true }
       setTrainingAnnotation(saved)
-      setAnnotationHistory((previous) => [...previous, saved])
+      setAnnotationHistory((previous) => [...previous.map((entry) => ({ ...entry, current: false })), saved])
       setAnnotationMessage('Five-class mask saved as pending review. It is not included in training export yet.')
-      onSaved?.()
+      onSaved?.('pending')
     } catch (failure) {
       setAnnotationMessage(failure.response?.data?.detail || 'Could not save this chamber annotation.')
     } finally {
       setBusy(false)
+      onResearchBusy?.(false)
     }
   }
 
   async function reviewTrainingAnnotation(state) {
-    if (!trainingAnnotation?.annotation_id) return
+    if (!trainingAnnotation?.annotation_id && (!researchSource || state !== 'rejected')) return
     setBusy(true)
+    onResearchBusy?.(true)
     setAnnotationMessage('')
     try {
-      const result = await workspaceService.reviewChamberAnnotation(image.id, trainingAnnotation.annotation_id, token, {
-        state, reason: annotationReason.trim(),
-      })
-      const reviewed = { ...trainingAnnotation, review: result.data }
+      const decision = { state, reason: annotationReason.trim() }
+      const annotationId = trainingAnnotation?.annotation_id
+      const review = researchSource
+        ? await workspaceService.decideFocusReviewSource(token, researchSource.source_image_id, annotationId, decision)
+        : (await workspaceService.reviewChamberAnnotation(image.id, annotationId, token, decision)).data
+      const reviewed = { ...trainingAnnotation, review }
+      if (researchSource) reviewed.decisions = [...(trainingAnnotation?.decisions || []), review]
       setTrainingAnnotation(reviewed)
       setAnnotationHistory((previous) => previous.map((entry) => entry.annotation_id === reviewed.annotation_id ? reviewed : entry))
       setAnnotationMessage(state === 'approved'
-        ? 'Annotation approved. It is now eligible for the authorized FOCUS training export.'
+        ? 'Annotation approved. Training export requires verified patient grouping.'
         : 'Annotation rejected. It will be excluded from training export.')
-      onSaved?.()
+      onSaved?.(state, !annotationId)
     } catch (failure) {
       setAnnotationMessage(failure.response?.data?.detail || 'Could not save the annotation review.')
     } finally {
       setBusy(false)
+      onResearchBusy?.(false)
     }
   }
 
@@ -192,16 +211,21 @@ export default function FetalContours({ image, metadata, panel, anatomicalView, 
       URL.revokeObjectURL(url)
       setAnnotationMessage('Downloaded current approved FOCUS image and mask pairs.')
     } catch (failure) {
-      setAnnotationMessage(failure.response?.data?.detail || 'No approved FOCUS annotations are available to export.')
+      const response = failure.response?.data
+      const data = response instanceof Blob
+        ? await response.text().then(JSON.parse).catch(() => ({}))
+        : response
+      const detail = data?.detail
+      setAnnotationMessage(detail || 'No approved FOCUS annotations are available to export.')
     } finally {
       setBusy(false)
     }
   }
 
-  return <Section title={pairTitle || 'Cardiac and thoracic contours'}>
-    <p className="mb-2 text-sm">Trace each boundary on the same confirmed four-chamber panel and cardiac phase. {metadata.spatial_regions?.length ? 'Calibrated DICOM regions are used when available.' : 'Uncalibrated areas are research pixel² values; the same-frame area ratio remains dimensionless.'}</p>
+  return <Section title={researchSource ? 'Trace the four chambers' : pairTitle || 'Cardiac and thoracic contours'}>
+    <p className="mb-2 text-sm">{researchSource ? 'Confirm this is a usable four-chamber view. Trace the LV, RV, LA and RA as four separate contours.' : `Trace each boundary on the same confirmed four-chamber panel and cardiac phase. ${metadata.spatial_regions?.length ? 'Calibrated DICOM regions are used when available.' : 'Uncalibrated areas are research pixel² values; the same-frame area ratio remains dimensionless.'}`}</p>
     <label className="field-label">Anatomical structure<select className="field-control" value={target} onChange={(event) => { setTarget(event.target.value); setEditingPoint(null) }}>
-      {!chamberPair && <><option value="heart">Heart</option><option value="thorax">Thorax</option></>}{(chamberPair || chamberNames).map((name) => <option key={name}>{name}</option>)}
+      {!chamberPair && !researchSource && <><option value="heart">Heart</option><option value="thorax">Thorax</option></>}{(chamberPair || chamberNames).map((name) => <option key={name} value={name}>{name}{researchSource ? ` (${contours[name].length} points)` : ''}</option>)}
     </select></label>
     {(!chamberPair || chamberPair.length > 0) && <label className="field-label">Cardiac phase (if known)<select className="field-control" value={cardiacPhase} onChange={(event) => { setCardiacPhase(event.target.value); setResult(null); setSaved(false); invalidateComparison() }}><option value="">Not known</option><option value="systole">Systole</option><option value="diastole">Diastole</option></select></label>}
     <div className="relative inline-block max-w-full">
@@ -216,7 +240,7 @@ export default function FetalContours({ image, metadata, panel, anatomicalView, 
     <div className="flex gap-2">
       <button type="button" className="secondary-button" disabled={busy} onClick={() => { setContours({ ...contours, [target]: [] }); setResult(null); setSaved(false); invalidateComparison() }}>Clear boundary</button>
       <button type="button" className="secondary-button" disabled={busy || !contours[target].length} onClick={() => { setContours({ ...contours, [target]: contours[target].slice(0, -1) }); setResult(null); setSaved(false); invalidateComparison() }}>Undo last point</button>
-      {!chamberPair && <button type="button" className="primary-button" disabled={busy || (['heart', 'thorax'].includes(target) ? contours.heart.length < 3 || contours.thorax.length < 3 : contours[target].length < 3)} onClick={() => calculate()}>Calculate area</button>}
+      {!chamberPair && !researchSource && <button type="button" className="primary-button" disabled={busy || (['heart', 'thorax'].includes(target) ? contours.heart.length < 3 || contours.thorax.length < 3 : contours[target].length < 3)} onClick={() => calculate()}>Calculate area</button>}
       {chamberPair && <button type="button" className="primary-button" disabled={busy || chamberPair.some((name) => contours[name].length < 3)} onClick={() => calculatePair()}>Calculate comparison</button>}
     </div>
     {result?.comparison && <div role="status" className="mt-2 space-y-1 text-sm"><p>{result.comparison.measurements.slice(0, 2).map((row) => `${row.name}: ${row.value.toFixed(2)} ${row.unit}`).join(' · ')}</p><p>{result.comparison.ratio_name}: {result.comparison.ratio.toFixed(3)} · {result.comparison.unit} area inputs · same panel and phase · unverified candidate</p><p className="text-xs text-slate-600">The ratio is dimensionless. Pixel² inputs are not physical areas.</p></div>}
@@ -226,29 +250,39 @@ export default function FetalContours({ image, metadata, panel, anatomicalView, 
       <button type="button" className="secondary-button" disabled={!token || busy} onClick={() => result?.comparison ? calculatePair(true) : calculate(true)}>Save measurement</button>
     </details>}
     {saved && <p role="status">Measurement saved with reviewer and source contours.</p>}
-    {!chamberPair && <details className="mt-4 rounded-lg border border-slate-200 p-3">
+    {!chamberPair && <details open={researchSource ? true : undefined} className="mt-4 rounded-lg border border-slate-200 p-3">
       <summary className="cursor-pointer font-semibold">Create or review a five-class training mask</summary>
-      <p className="mt-2 text-sm text-slate-600">Draw separate LV, RV, LA and RA boundaries on a FOCUS four-chamber source image. The backend checks the uploaded full image pixel-for-pixel against the configured FOCUS archive before saving. All unpainted pixels become background. Only authenticated, approved annotations enter the training export.</p>
+      <p className="mt-2 text-sm text-slate-600">{researchSource ? 'Unpainted pixels become background. Review the generated mask before approving. Save before opening the next image.' : 'Draw separate LV, RV, LA and RA boundaries on a FOCUS four-chamber source image. The backend verifies the uploaded pixels against the archive. Only approved masks with verified patient grouping enter training export.'}</p>
       <div className="my-2 flex flex-wrap gap-3 text-xs">
         {chamberNames.map((name) => <span key={name} className="inline-flex items-center gap-1"><i className="h-3 w-3 rounded-full" style={{ backgroundColor: chamberColours[name] }} />{name}</span>)}
         <span className="inline-flex items-center gap-1"><i className="h-3 w-3 rounded-full bg-slate-900" />Background (automatic)</span>
       </div>
-      <label className="field-label">Cardiologist review credential<input className="field-control" type="password" autoComplete="off" value={token} onChange={(event) => setToken(event.target.value)} /></label>
+      {!researchSource && <><label className="field-label">Cardiologist review credential<input className="field-control" type="password" autoComplete="off" value={token} onChange={(event) => setToken(event.target.value)} /></label>
       <label className="field-label">FOCUS source image path<input className="field-control" value={sourceImageId} onChange={(event) => setSourceImageId(event.target.value)} placeholder="training/images/001.png" /></label>
-      <label className="flex items-start gap-2 py-2 text-sm"><input type="checkbox" checked={focusSourceConfirmed} onChange={(event) => setFocusSourceConfirmed(event.target.checked)} /><span>I verified this image comes from the FOCUS CC BY 4.0 release.</span></label>
+      <label className="flex items-start gap-2 py-2 text-sm"><input type="checkbox" checked={focusSourceConfirmed} onChange={(event) => setFocusSourceConfirmed(event.target.checked)} /><span>I verified this image comes from the FOCUS CC BY 4.0 release.</span></label></>}
+      {researchSource && <label className="flex items-start gap-2 py-2 text-sm"><input type="checkbox" checked={focusSourceConfirmed} onChange={(event) => setFocusSourceConfirmed(event.target.checked)} /><span>I confirmed a usable four-chamber view.</span></label>}
       <label className="field-label">Annotation or review reason<input className="field-control" value={annotationReason} onChange={(event) => setAnnotationReason(event.target.value)} placeholder="Required for audit history" /></label>
       <div className="flex flex-wrap gap-2">
-        <button type="button" className="secondary-button" disabled={busy || !token} onClick={loadAnnotations}>Load saved annotations</button>
-        <button type="button" className="primary-button" disabled={busy || !token || !focusSourceConfirmed || !sourceImageId.trim() || !annotationReason.trim() || !panel?.id || chamberNames.some((name) => contours[name].length < 3)} onClick={saveTrainingAnnotation}>Save chamber mask for review</button>
-        {trainingAnnotation?.annotation_id && <>
-          <button type="button" className="secondary-button" disabled={busy || !token || !annotationReason.trim()} onClick={() => reviewTrainingAnnotation('rejected')}>Reject mask</button>
-          <button type="button" className="secondary-button" disabled={busy || !token || !annotationReason.trim()} onClick={() => reviewTrainingAnnotation('approved')}>Approve for research training</button>
+        {!researchSource && <button type="button" className="secondary-button" disabled={busy || !token} onClick={loadAnnotations}>Load saved annotations</button>}
+        <button type="button" className="primary-button" disabled={busy || !token || !focusSourceConfirmed || (!researchSource && !sourceImageId.trim()) || !annotationReason.trim() || !panel?.id || chamberNames.some((name) => contours[name].length < 3)} onClick={saveTrainingAnnotation}>Save chamber mask for review</button>
+        {(trainingAnnotation?.annotation_id || researchSource) && <>
+          <button type="button" className="secondary-button" disabled={busy || !token || !annotationReason.trim()} onClick={() => reviewTrainingAnnotation('rejected')}>{researchSource && !trainingAnnotation?.mask_preview ? 'Reject source image' : 'Reject mask'}</button>
+          <button type="button" className="secondary-button" disabled={busy || !token || !annotationReason.trim() || (researchSource && (!trainingAnnotation?.mask_preview || researchDirty))} onClick={() => reviewTrainingAnnotation('approved')}>Approve for research training</button>
         </>}
         <button type="button" className="secondary-button" disabled={busy || !token} onClick={exportReviewedAnnotations}>Export approved image/mask pairs</button>
       </div>
       {trainingAnnotation?.mask_preview && <div className="mt-3 flex flex-wrap items-start gap-4"><figure><figcaption className="mb-1 text-xs text-slate-600">Source panel</figcaption><img src={panel?.preview || image.url} alt="Source panel for chamber labels" className="max-h-52 bg-black" /></figure><figure><figcaption className="mb-1 text-xs text-slate-600">Generated categorical mask</figcaption><img src={trainingAnnotation.mask_preview} alt="Generated five-class mask; black is background" className="max-h-52 bg-black" /></figure></div>}
       {trainingAnnotation && <p className="mt-2 text-sm">Status: {trainingAnnotation.review?.state || trainingAnnotation.review_status || 'pending review'}{trainingAnnotation.review && ` · ${trainingAnnotation.review.reviewer} · ${trainingAnnotation.review.reason}`}</p>}
-      {annotationHistory.filter((entry) => !entry.current).map((entry) => <p className="text-xs text-slate-500" key={entry.annotation_id}>Superseded annotation {entry.annotation_id.slice(0, 8)} · {entry.reviewer} · {entry.reason}</p>)}
+      {researchSource && annotationHistory.length > 0 && <details className="mt-2 text-sm">
+        <summary>Annotation and review history</summary>
+        <ol className="mt-2 space-y-2">
+          {annotationHistory.map((entry) => <li key={entry.annotation_id}>
+            {entry.timestamp} · {entry.reviewer} · {entry.reason}
+            {entry.decisions?.map((decision, index) => <p key={index} className="ml-4">{decision.timestamp} · {decision.reviewer} · {decision.state} · {decision.reason}</p>)}
+          </li>)}
+        </ol>
+      </details>}
+      {!researchSource && annotationHistory.filter((entry) => !entry.current).map((entry) => <p className="text-xs text-slate-500" key={entry.annotation_id}>Superseded annotation {entry.annotation_id.slice(0, 8)} · {entry.reviewer} · {entry.reason}</p>)}
       {annotationMessage && <p role="status" className="mt-2 text-sm">{annotationMessage}</p>}
     </details>}
     {error && <p role="alert" className="text-sm text-red-700">{error}</p>}

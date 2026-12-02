@@ -18,13 +18,18 @@ IMAGE_SIZE = 384
 
 
 def load_annotation_manifest(path):
-    """Accept only FOCUS annotations with an explicit mapping and reviewer approval."""
+    """Load approved FOCUS exports or explicitly authorised external datasets."""
     path = Path(path)
     manifest = json.loads(path.read_text(encoding="utf-8"))
-    if manifest.get("format_version") != 1 or manifest.get("dataset") != "FOCUS":
-        raise ValueError("Expected a version 1 FOCUS chamber annotation manifest")
-    if manifest.get("license") != "CC-BY-4.0":
-        raise ValueError("Training accepts only annotations marked with the FOCUS CC-BY-4.0 license")
+    dataset = manifest.get("dataset")
+    license_name = manifest.get("license") or manifest.get("usage_permission")
+    if manifest.get("format_version") != 1 or not dataset or not license_name:
+        raise ValueError("Expected dataset name, licence or usage permission")
+    if dataset == "FOCUS" and license_name != "CC-BY-4.0":
+        raise ValueError("FOCUS annotations must retain the CC-BY-4.0 licence")
+    if dataset != "FOCUS" and (not str(manifest.get("source_url", "")).startswith(("https://", "http://"))
+                              or not manifest.get("mapping_provenance")):
+        raise ValueError("External datasets require a source URL and anatomical mapping provenance")
     if manifest.get("class_mapping") != CLASS_MAPPING or manifest.get("class_mapping_verified") is not True:
         raise ValueError("The five-class mapping must match the reviewed annotation schema")
     samples = manifest.get("samples")
@@ -35,8 +40,8 @@ def load_annotation_manifest(path):
         required = ("annotation_id", "image", "mask", "patient_group_id", "review_status", "reviewer", "source_license")
         if any(not sample.get(key) for key in required):
             raise ValueError("Every sample needs image, mask, patient group and review metadata")
-        if sample["review_status"] != "approved" or sample.get("source_dataset") != "FOCUS" or sample["source_license"] != "CC-BY-4.0":
-            raise ValueError("Unapproved or non-FOCUS annotations cannot enter training")
+        if sample["review_status"] != "approved" or sample.get("source_dataset") != dataset or sample["source_license"] != license_name:
+            raise ValueError("Unapproved annotations or mismatched dataset provenance")
         if sample["annotation_id"] in seen:
             raise ValueError("Duplicate annotation ID in training manifest")
         seen.add(sample["annotation_id"])
@@ -45,6 +50,10 @@ def load_annotation_manifest(path):
             candidate = (path.parent / relative).resolve()
             if relative.is_absolute() or ".." in relative.parts or path.parent.resolve() not in candidate.parents or not candidate.is_file():
                 raise ValueError(f"Missing {key} file for annotation {sample['annotation_id']}")
+        with Image.open(path.parent / sample["image"]) as image, Image.open(path.parent / sample["mask"]) as mask:
+            labels = np.asarray(mask)
+            if image.size != mask.size or labels.ndim != 2 or set(np.unique(labels)) != set(range(5)):
+                raise ValueError("Require aligned masks with all five reviewed class IDs")
     return manifest
 
 
@@ -65,8 +74,13 @@ class ChamberMaskDataset(Dataset):
         sample = self.samples[index]
         image_path = self.root / sample["image"]
         mask_path = self.root / sample["mask"]
-        image = Image.open(image_path).convert("L")
-        mask = Image.open(mask_path).convert("L")
+        with Image.open(image_path) as source_image, Image.open(mask_path) as source_mask:
+            image = source_image.convert("L")
+            labels = np.asarray(source_mask)
+            if labels.ndim != 2 or not set(np.unique(labels)).issubset(range(5)):
+                raise ValueError(f"Unsupported class ID in {sample['annotation_id']}")
+            # Paletted PNGs store class IDs independently of their display colours.
+            mask = Image.fromarray(labels.astype(np.uint8))
         if image.size != mask.size:
             raise ValueError(f"Image/mask dimensions differ for {sample['annotation_id']}")
 

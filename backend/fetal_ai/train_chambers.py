@@ -1,10 +1,12 @@
-"""Train a five-class U-Net from exported, expert-approved FOCUS masks."""
+"""Train a five-class U-Net from authorised, expert-approved chamber masks."""
 
 import argparse
 import hashlib
 import json
 import random
 from pathlib import Path
+
+from .model_evidence import dataset_fingerprint, sha256_file
 
 import numpy as np
 import torch
@@ -35,6 +37,15 @@ def train(args):
     device = select_device(args.device)
     manifest_path = args.dataset / "dataset.json"
     manifest = load_annotation_manifest(manifest_path)
+    if manifest["dataset"] == "FOCUS":
+        from .evaluate_focus_external import FOCUS_MD5
+
+        grouping = manifest.get("patient_grouping") or {}
+        if (grouping.get("archive_md5") != FOCUS_MD5
+                or any(not isinstance(grouping.get(key), str) or not grouping[key].strip()
+                       for key in ("verified_by", "evidence_reference"))):
+            raise ValueError("FOCUS training requires documented patient grouping tied to the source archive")
+    dataset_hash = dataset_fingerprint(manifest_path, manifest["samples"], mask_keys=("mask",))
     samples = split_by_patient(manifest["samples"], seed=args.seed)
     groups = {name: {item["patient_group_id"] for item in samples if item["split"] == name}
               for name in ("train", "validation", "test")}
@@ -108,9 +119,12 @@ def train(args):
         "normalization": "grayscale float32 [0,1], aspect-preserving letterbox",
         "class_mapping": CLASS_MAPPING,
         "class_mapping_verified": True,
-        "class_mapping_source": "Reviewed named chamber contours, schema version 1",
-        "dataset": "FOCUS",
-        "license": "CC-BY-4.0",
+        "class_mapping_source": manifest.get("mapping_provenance", "Reviewed named FOCUS contours, schema version 1"),
+        "dataset": manifest["dataset"],
+        "dataset_provenance": {key: manifest[key] for key in ("dataset", "license", "usage_permission",
+                                                              "source_url", "mapping_provenance", "patient_grouping") if key in manifest},
+        "dataset_sha256": dataset_hash,
+        "patient_split_sha256": sha256_file(split_path),
         "approved_annotation_ids": [item["annotation_id"] for item in samples],
         "patient_split_file": split_path.name,
         "independent_test_evaluation": None,

@@ -134,7 +134,7 @@ def focus_metrics(path, spec):
         return None
 
 
-def focus_segmentation(pixels):
+def focus_segmentation(pixels, *, mask_callback=None):
     """Run only on a user-identified four-chamber image or montage panel."""
     import base64
     from io import BytesIO
@@ -197,6 +197,8 @@ def focus_segmentation(pixels):
         rows = np.arange(height) * h // height
         columns = np.arange(width) * w // width
         heart, thorax = masks[:, y:y + h, x:x + w][:, rows[:, None], columns]
+        if mask_callback is not None:
+            mask_callback(heart.copy(), thorax.copy())
         if not heart.any() or not thorax.any():
             return {'status': 'Insufficient segmentation evidence', 'verified': False}
 

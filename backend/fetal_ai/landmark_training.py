@@ -1,5 +1,4 @@
 """Train research landmark heatmaps from reviewed, patient-grouped annotations."""
-import hashlib
 import argparse
 import json
 from pathlib import Path
@@ -7,10 +6,12 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 import torch
+from torch.nn import functional as F
 from torch.utils.data import Dataset, DataLoader
 
 from .chamber_training import split_by_patient
 from .segmentation import UNet
+from .model_evidence import dataset_fingerprint, sha256_file
 
 
 class LandmarkDataset(Dataset):
@@ -54,32 +55,55 @@ class LandmarkDataset(Dataset):
         return torch.from_numpy(canvas[None]), torch.from_numpy(targets), torch.from_numpy(present)
 
 
+def landmark_loss(logits, targets, present):
+    active = present.bool()
+    if not active.any():
+        raise ValueError("No annotated landmarks in batch")
+    target = targets.flatten(2)[active]
+    target = target / target.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+    log_probs = F.log_softmax(logits.flatten(2)[active], dim=-1)
+    return -(target * log_probs).sum(dim=-1).mean()
+
+
 def train(root, output, epochs=1, size=256):
     root, output = Path(root), Path(output)
-    manifest = json.loads((root / 'dataset.json').read_text())
+    manifest_path = root / 'dataset.json'
+    manifest = json.loads(manifest_path.read_text())
     names = manifest.get('landmark_names')
     if not names or len(set(names)) != len(names):
         raise ValueError('A unique, reviewed landmark mapping is required')
     if any(sample.get('review_status') != 'approved' or not sample.get('reviewer')
            for sample in manifest['samples']):
         raise ValueError('Every sample must have an approved review')
+    if epochs < 1 or size < 32 or size % 4:
+        raise ValueError('Positive epochs and a size divisible by four and at least 32 are required')
+    digest = dataset_fingerprint(manifest_path, manifest['samples'])
     samples = split_by_patient(manifest['samples'])
+    for split in ('train', 'validation', 'test'):
+        missing = set(names) - {name for row in samples if row['split'] == split
+                                for name, point in row.get('landmarks', {}).items() if point is not None}
+        if missing:
+            raise ValueError(f'{split} has no annotations for: {", ".join(sorted(missing))}')
     datasets = {split: LandmarkDataset(root, [s for s in samples if s['split'] == split], names, size)
                 for split in ('train', 'validation', 'test')}
     torch.manual_seed(2026)
     np.random.seed(2026)
     model = UNet(classes=len(names))
     optimizer = torch.optim.Adam(model.parameters(), lr=0.0001)
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, factor=0.5, patience=2)
+    output.mkdir(parents=True, exist_ok=True)
+    checkpoint = output / 'landmark-unet.pt'
+    best_loss, best_epoch = float('inf'), 0
     history = []
     for epoch in range(epochs):
-        row = {'epoch': epoch + 1}
+        row = {'epoch': epoch + 1, 'learning_rate': optimizer.param_groups[0]['lr']}
         for split in ('train', 'validation'):
             model.train(split == 'train')
             losses = []
-            for image, target, present in DataLoader(datasets[split], batch_size=1):
+            for image, target, present in DataLoader(datasets[split], batch_size=1, shuffle=split == 'train'):
                 with torch.set_grad_enabled(split == 'train'):
                     logits = model(image)
-                    loss = (((logits.sigmoid() - target) ** 2) * present[:, :, None, None]).sum() / (present.sum() * size * size)
+                    loss = landmark_loss(logits, target, present)
                     if split == 'train':
                         optimizer.zero_grad()
                         loss.backward()
@@ -87,14 +111,22 @@ def train(root, output, epochs=1, size=256):
                 losses.append(float(loss.detach()))
             row[split + '_loss'] = float(np.mean(losses))
         history.append(row)
-    output.mkdir(parents=True, exist_ok=True)
-    torch.save(model.state_dict(), output / 'landmark-unet.pt')
-    (output / 'training.json').write_text(json.dumps({'names': names, 'size': size, 'splits': samples,
-        'history': history, 'inference_enabled': False, 'research_only': True}, indent=2))
-    (output / 'manifest.json').write_text(json.dumps({'weights': 'landmark-unet.pt',
-        'sha256': hashlib.sha256((output / 'landmark-unet.pt').read_bytes()).hexdigest(),
-        'names': names, 'size': size, 'evaluation': 'landmark-evaluation.json',
-        'inference_enabled': False, 'research_only': True}, indent=2))
+        validation_loss = row['validation_loss']
+        if not np.isfinite(validation_loss):
+            raise ValueError('Nonfinite validation loss')
+        scheduler.step(validation_loss)
+        if validation_loss < best_loss:
+            best_loss, best_epoch = validation_loss, row['epoch']
+            torch.save(model.state_dict(), checkpoint)
+        elif row['epoch'] - best_epoch >= 6:
+            break
+    common = {'names': names, 'size': size, 'sha256': sha256_file(checkpoint),
+              'dataset_sha256': digest, 'best_epoch': best_epoch,
+              'inference_enabled': False, 'research_only': True}
+    (output / 'training.json').write_text(json.dumps({**common, 'splits': samples,
+                                                       'history': history}, indent=2))
+    (output / 'manifest.json').write_text(json.dumps({**common, 'weights': checkpoint.name,
+                                                       'evaluation': 'landmark-evaluation.json'}, indent=2))
     return history
 
 

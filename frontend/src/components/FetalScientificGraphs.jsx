@@ -46,8 +46,12 @@ function ChamberClassReview({ image, segmentation, onReviewed }) {
     finally { setSaving(false) }
   }
   const chosen = names.map((name) => classes[name])
-  const valid = chosen.every((value) => value !== undefined && value !== '') && new Set(chosen).size === 5
+  const valid = chosen.every((value) => value !== undefined && value !== '') && new Set(chosen.map(Number)).size === 5
   const maskEligible = segmentation.quality_control?.measurements_eligible !== false
+  const initialBackground = segmentation.background_channel
+    ?? Object.entries(segmentation.anatomical_channels || {}).find(([, name]) => name === 'Background')?.[0]
+    ?? 4
+  const changedBackground = !mappingLocked && Number(classes.Background) !== Number(initialBackground)
   return <details className="mt-3"><summary className="cursor-pointer font-medium">Clinician: review chamber masks for this image</summary>
     <p className="mt-2 text-xs text-amber-800">{mappingLocked
       ? `The evaluated model uses the verified mapping: ${segmentation.mapping_source}. Confirm that these masks fit this image, or reject them. This does not approve clinical measurements.`
@@ -55,8 +59,10 @@ function ChamberClassReview({ image, segmentation, onReviewed }) {
     {names.map((name) => <label className="field-label" key={name}>{name}<select className="field-control" disabled={mappingLocked} value={classes[name] ?? ''} onChange={(event) => setClasses({ ...classes, [name]: event.target.value })}><option value="">Select class</option>{Object.keys(segmentation.channel_pixel_counts || {}).map((index) => <option key={index} value={index}>Class {index}</option>)}</select></label>)}
     <label className="field-label">Review credential<input className="field-control" type="password" autoComplete="off" value={token} onChange={(event) => setToken(event.target.value)} /></label>
     <label className="field-label">Review reason<input className="field-control" value={reason} onChange={(event) => setReason(event.target.value)} /></label>
-    <button type="button" className="secondary-button" disabled={!maskEligible || !valid || !token || !reason.trim() || saving} onClick={() => save('identify')}>Save class identification</button>
-    {!maskEligible && <p role="status" className="text-amber-800">This model mask failed technical checks. You can reject it, but it cannot be assigned to measurements.</p>}
+    <button type="button" className="secondary-button" disabled={(!maskEligible && !changedBackground) || !valid || !token || !reason.trim() || saving} onClick={() => save('identify')}>Save class identification</button>
+    {!maskEligible && <p role="status" className="text-amber-800">{mappingLocked
+      ? 'This model mask failed technical checks. Reviewers can reject it.'
+      : 'The mask failed checks with the proposed background class. If you confirm a different background class, the app will check the mask again before saving.'}</p>}
     <button type="button" className="secondary-button" disabled={!token || !reason.trim() || saving} onClick={() => save('reject')}>Reject mask</button>
     <p role="status" className="text-sm">{message}</p>
   </details>
@@ -123,9 +129,16 @@ const landmarkOptions = {
   vessel: ['Aortic diameter', 'Pulmonary artery diameter', 'Superior vena cava diameter', 'Aortic isthmus diameter', 'Ductal arch diameter', 'Other major vessel diameter'],
 }
 
-export default function FetalScientificGraphs({ image, axis, records, regions = [], contourReady, focus, chamberSegmentation, busy, onSegment, onChamberReviewed, metadata, panel, anatomicalView, onMeasurement, onSaved, onInvalidate }) {
+export default function FetalScientificGraphs({ image, axis, records, regions = [], contourReady, focus, chamberSegmentation, busy, onSegment, onChamberReviewed, metadata, panel, anatomicalView, landmarkViews, landmarkModelConfigured, onMeasurement, onSaved, onInvalidate }) {
   const validAxis = Number.isFinite(axis?.value) && axis.value >= 0 && axis.value <= 180
-  const savedAxis = records.filter((row) => row.name === 'Cardiac axis angle' && row.unit === 'degrees' && row.calibration && row.decision?.state !== 'rejected' && Number.isFinite(row.value) && row.value > 0)
+  const savedAxis = records.filter((row) => row.name === 'Cardiac axis angle' && row.unit === 'degrees'
+    && row.calibration && row.decision?.state !== 'rejected' && !row.quality_flags?.length
+    && Number.isFinite(row.value) && row.value >= 0 && row.value <= 180)
+  const focusHasRatio = Number.isFinite(focus?.cardiothoracic_area_ratio)
+  const landmarkTool = (id, allowedLabels) => image && metadata && <FetalLandmarks
+    key={`landmarks-${image.id}-${id}-${panel?.id || 'single'}-${anatomicalView}`} image={image} metadata={metadata}
+    panel={panel} anatomicalView={anatomicalView} allowedLabels={allowedLabels} landmarkViews={landmarkViews}
+    landmarkModelConfigured={landmarkModelConfigured} onMeasurement={onMeasurement} onSaved={onSaved} onInvalidate={onInvalidate} />
   return <div className="space-y-4">
     {(chamberSegmentation || focus?.diagnostics || (image && regions.length > 1)) && <div id="chamber-model-output" className="rounded-lg border border-slate-200 p-4">
       <h4 className="font-semibold">{chamberSegmentation?.overlay ? `${chamberSegmentation.model_name || 'DPC-MSGATNet'} chamber candidates` : 'Model diagnostics'}</h4>
@@ -172,6 +185,7 @@ export default function FetalScientificGraphs({ image, axis, records, regions = 
         {row.overlay && <img src={row.overlay} alt="Predicted cardiac axis and reference lines" className="max-h-56"/>}
       </div>)}<p className="text-xs text-amber-800">Unsigned geometric angle; a clinical cardiac-axis convention has not been established.</p></>}
       {!validAxis && !savedAxis.length && <p className="mt-2 text-sm text-slate-600">A readable source-reported cardiac axis or saved calibrated landmark angle is required for this graph.</p>}
+      {landmarkTool('axis', ['Cardiac axis angle'])}
     </div>
     {graphDefinitions.map((definition) => {
       const units = definition.units || [definition.unit]
@@ -223,8 +237,7 @@ export default function FetalScientificGraphs({ image, axis, records, regions = 
           {regions.length > 1 ? <details className="mt-2"><summary className="cursor-pointer font-medium">Choose a panel for FOCUS</summary><p className="my-2 text-slate-600">Only select a panel you have identified as a four-chamber view.</p><div className="flex flex-wrap gap-2">{regions.map((region) => <button key={region.id} type="button" className="secondary-button" disabled={busy} onClick={() => onSegment?.(region.id)}>Confirm panel {region.id} as four-chamber and segment</button>)}</div></details> : <p className="mt-2 text-slate-600">For a single image, select Four-chamber view above and use “Segment this single four-chamber frame”.</p>}
           {focus?.reference && <FocusDatasetComparison focus={focus} panel={regions.find(({ id }) => id === focus.region_id)} image={image} />}
           {focus && !focus.reference && focus.status !== 'Research inference complete' && <p role="status" className="mt-2 text-amber-800">FOCUS: {focus.status}{focus.reason ? ` · ${focus.reason}` : ''}</p>}
-          {!focus?.reference && focus?.status === 'Research inference complete' && focus.mask_relationship !== 'contained' && <p role="status" className="mt-2 text-amber-800">FOCUS masks are not contained; no ratio is calculated. Review or trace the contours manually.</p>}
-          {!focus?.reference && focus?.status === 'Research inference complete' && focus.mask_relationship === 'contained' && <p className="mt-2 text-amber-800">FOCUS segmentation completed. Raw pixel counts are in developer diagnostics; physical areas require calibration.</p>}
+          {!focus?.reference && focus?.status === 'Research inference complete' && !focusHasRatio && <p role="status" className="mt-2 text-amber-800">FOCUS masks are not contained; no ratio is calculated. Review or trace the contours manually.</p>}
         </div>}
         {groups.size ? [...groups.entries()].map(([key, group]) => <div key={key}>
           {group.filter((row, index) => row.overlay && (!segmentationMatchesPanel || row.overlay !== chamberSegmentation?.pair_overlays?.[definition.id])
@@ -237,7 +250,7 @@ export default function FetalScientificGraphs({ image, axis, records, regions = 
           <p className="mt-1 text-xs text-slate-600">{[group[0].anatomical_view || 'View not recorded', group[0].cardiac_phase || 'Phase not recorded', group[0].method || 'Method not recorded', group[0].source].filter(Boolean).join(' · ')}</p>
           {definition.names.length > 1 && definition.names.filter((name) => !group.some((row) => row.name === name)).length > 0 && <p className="mt-1 text-xs text-slate-600">Additional comparable annotations may be needed for a full comparison.</p>}
         </div>) : !(definition.id === 'ratio' && focus?.reference) && <p className="mt-2 text-sm text-slate-600">{definition.needs} Use the annotation tools above to calculate a candidate.</p>}
-        {landmarkOptions[definition.id] && image && metadata && <FetalLandmarks key={`landmarks-${image.id}-${definition.id}-${panel?.id || 'single'}`} image={image} metadata={metadata} panel={panel} anatomicalView={anatomicalView} allowedLabels={landmarkOptions[definition.id]} onMeasurement={onMeasurement} onSaved={onSaved} onInvalidate={onInvalidate} />}
+        {landmarkOptions[definition.id] && landmarkTool(definition.id, landmarkOptions[definition.id])}
       </div>
     })}
   </div>

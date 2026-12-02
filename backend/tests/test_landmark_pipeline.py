@@ -28,7 +28,7 @@ class LandmarkPipelineTests(unittest.TestCase):
             root = Path(temp)
             samples = []
             for i in range(3):
-                Image.fromarray(np.arange(1024, dtype=np.uint8).reshape(32,32)).save(root / f'{i}.png')
+                Image.fromarray((np.arange(1024, dtype=np.uint8) + i).reshape(32,32)).save(root / f'{i}.png')
                 samples.append({'image': f'{i}.png', 'patient_group_id': str(i),
                     'review_status': 'approved', 'reviewer': 'synthetic-reviewer',
                     'landmarks': {'synthetic-a': [8,8], 'synthetic-b': [24,24]}})
@@ -39,7 +39,17 @@ class LandmarkPipelineTests(unittest.TestCase):
             self.assertEqual(report['patient_count'], 1)
             self.assertEqual(len(report['sha256']),64)
             with self.assertRaisesRegex(ValueError, 'approval'):
-                predict_endpoints(np.zeros((32,32)), root/'model/manifest.json', 'view','metric')
+                predict_endpoints(np.zeros((32,32)), root/'model/manifest.json', 'Four-chamber view','Mitral annulus')
+            dataset = root / 'dataset.json'
+            original = dataset.read_bytes()
+            dataset.write_bytes(original + b'\n')
+            with self.assertRaisesRegex(ValueError, 'does not match'):
+                evaluate(root, root / 'model')
+            dataset.write_bytes(original)
+            checkpoint = root / 'model/landmark-unet.pt'
+            checkpoint.write_bytes(checkpoint.read_bytes() + b'unexpected')
+            with self.assertRaisesRegex(ValueError, 'does not match'):
+                evaluate(root, root / 'model')
             samples[0]['review_status'] = 'pending'
             with self.assertRaisesRegex(ValueError, 'review'):
                 LandmarkDataset(root, samples, ['synthetic-a'],32)[0]

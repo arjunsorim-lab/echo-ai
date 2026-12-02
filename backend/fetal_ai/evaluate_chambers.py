@@ -14,8 +14,10 @@ from torch.utils.data import DataLoader
 
 from .chamber_annotations import CLASS_MAPPING
 from .chamber_training import (
-    CLASS_NAMES, ChamberMaskDataset, confusion_matrix, scores_from_confusion,
+    CLASS_NAMES, ChamberMaskDataset, confusion_matrix, load_annotation_manifest,
+    scores_from_confusion, split_by_patient,
 )
+from .model_evidence import chamber_protocol_passes, dataset_fingerprint, sha256_file
 from .segmentation import UNet
 
 
@@ -124,12 +126,14 @@ def verify_dpc_class_mapping(checkpoint_path: Path, manifest_path: Path | None) 
     raw_mapping = manifest.get("mapping")
     if not isinstance(raw_mapping, dict) or set(map(str, raw_mapping.keys())) != {"0", "1", "2", "3", "4"}:
         raise ValueError("DPC mapping manifest must define an explicit mapping for channels 0..4")
-    return {int(k): int(v) for k, v in raw_mapping.items()}
+    mapping = {int(k): int(v) for k, v in raw_mapping.items()}
+    if set(mapping.values()) != set(range(5)):
+        raise ValueError("DPC class mapping must match each verified chamber and background exactly once")
+    return mapping
 
 
-def _dpc_to_training_ids(dpc_labels, mapping=None):
+def _dpc_to_training_ids(dpc_labels, mapping):
     """Map only independently verified DPC channel names into this annotation schema."""
-    mapping = mapping or {0: 1, 1: 3, 2: 2, 3: 4, 4: 0}
     output = np.zeros_like(dpc_labels, dtype=np.uint8)
     for old, new in mapping.items():
         output[np.asarray(dpc_labels) == old] = new
@@ -140,10 +144,20 @@ def evaluate(args):
     device = torch.device(args.device if args.device != "auto" else
                           ("cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"))
     model, model_manifest = load_model(args.model_manifest, device)
-    dataset_manifest = json.loads((args.dataset / "dataset.json").read_text(encoding="utf-8"))
-    if dataset_manifest.get("class_mapping") != CLASS_MAPPING or dataset_manifest.get("license") != "CC-BY-4.0":
-        raise ValueError("Evaluation data mapping or license does not match the training data schema")
+    dataset_path = args.dataset / "dataset.json"
+    dataset_manifest = load_annotation_manifest(dataset_path)
+    dataset_hash = dataset_fingerprint(dataset_path, dataset_manifest["samples"], mask_keys=("mask",))
+    split_hash = sha256_file(args.split_file)
+    if (dataset_hash != model_manifest.get("dataset_sha256")
+            or split_hash != model_manifest.get("patient_split_sha256")):
+        raise ValueError("Dataset or patient split checksum does not match training")
     split_file = json.loads(args.split_file.read_text(encoding="utf-8"))
+    expected = split_by_patient(dataset_manifest["samples"], seed=split_file["seed"])
+    if split_file["samples"] != [{key: row[key] for key in ("annotation_id", "patient_group_id", "split")}
+                               for row in expected]:
+        raise ValueError("Patient split does not match the training dataset")
+    protocol_path = getattr(args, "acceptance_protocol", None)
+    protocol = json.loads(protocol_path.read_text()) if protocol_path else None
     split_by_id = {sample["annotation_id"]: sample["split"] for sample in split_file["samples"]}
     samples = [sample for sample in dataset_manifest["samples"]
                if split_by_id.get(sample["annotation_id"]) == args.split]
@@ -171,36 +185,44 @@ def evaluate(args):
     with torch.inference_mode():
         for index, batch in enumerate(loader):
             images = batch["image"].to(device)
-            truth = batch["mask"][0].cpu().numpy().astype(np.uint8)
-            prediction = model(images).argmax(dim=1)[0].cpu().numpy().astype(np.uint8)
-            matrix += confusion_matrix(truth, prediction)
-            sample_scores = scores_from_confusion(confusion_matrix(truth, prediction))
+            sample = samples[index]
+            source_path = args.dataset / sample["image"]
+            with Image.open(args.dataset / sample["mask"]) as mask:
+                truth = np.asarray(mask, dtype=np.uint8)
+            predicted_labels = model(images).argmax(dim=1)[0].cpu().numpy().astype(np.uint8)
+            # Score real source pixels so model-input padding cannot affect the comparison.
+            prediction = restore_to_source(predicted_labels, truth.shape[::-1], model_manifest["input_size"])
+            sample_matrix = confusion_matrix(truth, prediction)
+            matrix += sample_matrix
+            sample_scores = scores_from_confusion(sample_matrix)
             chamber_dice = [sample_scores[name]["dice"] for name in CLASS_NAMES[1:]]
             sample_macro.append(float(np.mean(chamber_dice)))
             sample_by_patient.append(batch["patient_group_id"][0])
             candidate_masks.append(prediction)
             truth_masks.append(truth)
-            sample = samples[index]
-            source_path = args.dataset / sample["image"]
             source_images.append(source_path)
             if args.baseline_dpc_checkpoint:
                 image_array = np.asarray(Image.open(source_path).convert("L"))
                 baseline_result = segment_unlabelled(image_array, args.baseline_dpc_checkpoint)
                 baseline_prediction = _dpc_to_training_ids(baseline_result["labels"], dpc_mapping)
-                # Score at the model's training resolution so the paired pixel arrays align.
-                baseline_small = letterbox_labels(baseline_prediction, model_manifest["input_size"])
-                baseline_masks.append(baseline_small)
-                baseline_scores = scores_from_confusion(confusion_matrix(truth, baseline_small))
+                baseline_masks.append(baseline_prediction)
+                baseline_scores = scores_from_confusion(confusion_matrix(truth, baseline_prediction))
                 baseline_macro.append(float(np.mean([baseline_scores[name]["dice"] for name in CLASS_NAMES[1:]])))
 
     candidate_scores = scores_from_confusion(matrix)
     report = {
         "split": args.split,
         "sample_count": len(samples),
+        "source_image_count": len({sample["image"] for sample in samples}),
+        "dataset_sha256": dataset_hash,
+        "checkpoint_sha256": model_manifest["checkpoint_sha256"],
+        "patient_split_sha256": split_hash,
+        "acceptance_protocol": protocol,
         "patient_count": len(set(sample_by_patient)),
         "class_mapping": CLASS_MAPPING,
         "per_class": candidate_scores,
         "confusion_matrix": matrix.tolist(),
+        "metric_geometry": "original source pixels",
         "research_only": True,
     }
     if args.baseline_dpc_checkpoint:
@@ -218,28 +240,23 @@ def evaluate(args):
             (candidate_scores[name]["dice"] or 0) >= (report["baseline"]["per_class"][name]["dice"] or 0) - 0.01
             for name in CLASS_NAMES[1:]
         )
-        report["inference_eligible"] = bool(
-            args.split == "test" and comparison["patient_count"] >= 10
-            and comparison["ci_95_percent"][0] > 0
+        report["paired_comparison_passed"] = bool(
+            comparison["patient_count"] >= 10 and comparison["ci_95_percent"][0] > 0
             and all_classes_non_degraded and baseline_mapping_verified
         )
-    else:
-        report["inference_eligible"] = False
+    report["inference_eligible"] = (
+        chamber_protocol_passes(protocol, report, CLASS_NAMES[1:])
+        and report.get("paired_comparison_passed", True)
+    )
 
     for index, (source_path, truth, prediction) in enumerate(zip(source_images, truth_masks, candidate_masks)):
-        source_image = Image.open(source_path).convert("L")
-        source_size = source_image.size
-        raw_truth = np.asarray(Image.open(args.dataset / samples[index]["mask"]).convert("L"), dtype=np.uint8)
-        truth_source = raw_truth
-        prediction_source = restore_to_source(prediction, source_size, model_manifest["input_size"])
-        overlay_comparison(source_path, truth_source, prediction_source,
-                           args.output / f"{index:04d}-overlay.png")
+        overlay_comparison(source_path, truth, prediction, args.output / f"{index:04d}-overlay.png")
 
     (args.output / "confusion-matrix.json").write_text(json.dumps(matrix.tolist(), indent=2), encoding="utf-8")
     _save_confusion_image(matrix, args.output / "confusion-matrix.png")
     (args.output / "evaluation.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
 
-    # A model can be enabled for research inference only after paired independent test improvement.
+    # Absolute criteria always apply; a supplied baseline must also pass the paired comparison.
     manifest_path = Path(args.model_manifest)
     model_manifest["independent_test_evaluation"] = {
         "split": args.split,
@@ -282,6 +299,7 @@ def main():
     parser.add_argument("--split", choices=("validation", "test"), default="test")
     parser.add_argument("--baseline-dpc-checkpoint", type=Path)
     parser.add_argument("--dpc-mapping-manifest", type=Path)
+    parser.add_argument("--acceptance-protocol", type=Path)
     parser.add_argument("--device", choices=("auto", "cpu", "mps", "cuda"), default="auto")
     evaluate(parser.parse_args())
 

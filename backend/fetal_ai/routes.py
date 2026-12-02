@@ -146,6 +146,8 @@ def response(conn, item):
     for region in montage.get('regions', [])
     if region.get('view')
 ], 'graphs': graphs,
+            'landmark_views': {name: sorted(views) for name, views in LANDMARK_VIEWS.items()},
+            'landmark_model_configured': bool(os.getenv('ECHO_FETAL_LANDMARK_MANIFEST')),
             'missing_information': ['Validated models', 'Verified calibration', 'Approved references', 'Clinical review'],
             'analysis_status': 'Clinical Review Required' if row else 'Analysis Pending', 'model_version': None, 'clinical_verification': 'Not verified'}
 
@@ -197,7 +199,10 @@ def get_analysis(media_id: int):
                         from .chamber_segmentation import same_frame_area_ratios, chamber_pair_overlay, assess_prediction_quality, assess_reviewed_prediction_quality
                         segmentation['quality_control'] = (assess_reviewed_prediction_quality(labels)
                             if segmentation.get('quality_control', {}).get('policy') == 'reviewed-five-class-unet-v1'
-                            else assess_prediction_quality(labels, segmentation.get('background_channel', 4)))
+                            else assess_prediction_quality(labels, review['classes']['Background']))
+                        segmentation['background_channel'] = review['classes']['Background']
+                        segmentation['measurement_status'] = ('Research candidate'
+                            if segmentation['quality_control']['measurements_eligible'] else 'Measurement withheld')
                         segmentation['anatomical_pixel_counts'] = {
                             name: int(np.count_nonzero(labels == int(index)))
                             for index, name in class_map.items() if name != 'Background'
@@ -591,7 +596,10 @@ def review_chamber_classes(media_id: int, body: ChamberClassReview, authorizatio
         if body.classes != fixed_map:
             raise HTTPException(422, 'This evaluated model has a fixed verified class mapping; reject the mask if its anatomy is incorrect.')
     quality = segmentation.get('quality_control') or {}
-    if body.action == 'identify' and quality.get('measurements_eligible') is False:
+    proposed_background = segmentation.get('background_channel', 4)
+    background = body.classes.get('Background', proposed_background)
+    if (body.action == 'identify' and quality.get('measurements_eligible') is False
+            and (segmentation.get('mapping_locked') or background == proposed_background)):
         reasons = ' '.join(quality.get('flags') or ['The model mask did not pass technical quality checks.'])
         raise HTTPException(422, 'This mask cannot be assigned to measurements: ' + reasons)
     try:
@@ -599,9 +607,10 @@ def review_chamber_classes(media_id: int, body: ChamberClassReview, authorizatio
         if labels.ndim != 2 or not set(np.unique(labels)).issubset(set(range(5))):
             raise ValueError('Invalid segmentation label map')
         from .chamber_segmentation import assess_prediction_quality, assess_reviewed_prediction_quality
+        # The dominance and boundary checks apply to the foreground classes.
         mask_quality = (assess_reviewed_prediction_quality(labels)
                         if quality.get('policy') == 'reviewed-five-class-unet-v1'
-                        else assess_prediction_quality(labels, segmentation.get('background_channel', 4)))
+                        else assess_prediction_quality(labels, background))
         if body.action == 'identify' and not mask_quality['measurements_eligible']:
             raise ValueError('This mask cannot be assigned to measurements: ' + ' '.join(mask_quality['flags']))
         counts = {name: int(np.count_nonzero(labels == index)) for name, index in body.classes.items()}
@@ -708,6 +717,8 @@ def review_chamber_classes(media_id: int, body: ChamberClassReview, authorizatio
         'pair_overlays': pair_overlays,
         'calibrated_areas_mm2': ({name: counts[name] * area_scale for name in names - {'Background'}} if calibration else None),
         'quality_control': mask_quality,
+        'background_channel': background,
+        'measurement_status': 'Research candidate',
         'mapping_source': 'Image-specific authenticated reviewer correction',
         'review_details': {'reviewer': reviewer, 'timestamp': timestamp, 'reason': body.reason.strip()},
     }}
@@ -768,6 +779,10 @@ def measure_landmarks(media_id: int, landmarks: LandmarkDistance, authorization:
 def calculate_landmark_measurement(media_id, landmarks, analysis):
     from .measurements import cardiac_axis_degrees, distance_mm, distance_pixels, validated_spacing
 
+    if landmarks.label == 'Cardiac axis angle' and landmarks.reference is None:
+        raise HTTPException(422, 'Cardiac axis requires a vertex and two axis endpoints')
+    if landmarks.label != 'Cardiac axis angle' and landmarks.reference is not None:
+        raise HTTPException(422, 'Only cardiac axis accepts a reference endpoint')
     points = (landmarks.start, landmarks.end)
     if landmarks.reference is not None:
         points += (landmarks.reference,)
@@ -1417,26 +1432,61 @@ def export_chamber_training_dataset(authorization: str | None = Header(None)):
     import zipfile
     from hashlib import sha256
     from fastapi.responses import Response
-    from PIL import Image
     import numpy as np
-    from .chamber_annotations import CLASS_MAPPING, png_bytes, rasterize_chamber_contours
+    from .chamber_annotations import CLASS_MAPPING, png_bytes, rasterize_chamber_contours, verify_focus_source
     from .image_processing import load_image
+    from .focus_review import SOURCE_URL, approved_batch_rows, archive_path, patient_groups
     from .longitudinal import database
 
     reviewer_identity(authorization)
+    groups, grouping_provenance = patient_groups()
     try:
-        collection = database().media
-        documents = list(collection.find(
+        store = database(required=False)
+        documents = list(store.media.find(
             {'chamber_annotation_history': {'$exists': True}},
             {'identity': 1, 'chamber_annotation_history': 1, 'chamber_annotation_reviews': 1,
              'patient_id': 1, 'visit_id': 1},
-        ))
+        )) if store is not None else []
     except Exception as exc:
         raise HTTPException(503, 'Could not load reviewed chamber annotations') from exc
 
     archive = io.BytesIO()
     samples = []
+    exported_sources = set()
+
+    def write_sample(output, annotation, decision, pixels):
+        source_id = annotation['source_image_id']
+        if source_id in exported_sources:
+            raise HTTPException(409, f'Multiple approved contour sets for {source_id}; keep one current approved mask')
+        x, y, width, height = annotation['bounds']
+        panel = np.asarray(pixels)[y:y + height, x:x + width]
+        mask = rasterize_chamber_contours(
+            annotation['contours'], (pixels.shape[1], pixels.shape[0]), annotation['bounds'])
+        annotation_id = annotation['annotation_id']
+        sample_id = sha256(annotation_id.encode('ascii')).hexdigest()[:20]
+        image_name, mask_name = f'images/{sample_id}.png', f'masks/{sample_id}.png'
+        output.writestr(image_name, png_bytes(panel))
+        output.writestr(mask_name, png_bytes(mask))
+        samples.append({
+            'annotation_id': annotation_id,
+            'image': image_name,
+            'mask': mask_name,
+            'patient_group_id': groups[source_id],
+            'review_status': 'approved',
+            'reviewer': decision['reviewer'],
+            'reviewed_at': str(decision['timestamp']),
+            'review_reason': decision['reason'],
+            'source_dataset': 'FOCUS',
+            'source_license': 'CC-BY-4.0',
+            'source_image_id': source_id,
+            'anatomical_view': annotation['anatomical_view'],
+            'cardiac_phase': annotation['cardiac_phase'],
+        })
+        exported_sources.add(source_id)
+
     with zipfile.ZipFile(archive, 'w', compression=zipfile.ZIP_DEFLATED) as output:
+        for annotation, decision, pixels in approved_batch_rows(groups):
+            write_sample(output, annotation, decision, pixels)
         for document in documents:
             media_id = document.get('_id')
             identity = document.get('identity') or {}
@@ -1449,7 +1499,7 @@ def export_chamber_training_dataset(authorization: str | None = Header(None)):
                        and entry.get('fetus') == identity.get('fetus')]
             for annotation in annotations:
                 annotation_id = annotation.get('annotation_id')
-                if annotation_id in superseded or not identity:
+                if annotation_id in superseded or not identity or annotation.get('source_image_id') not in groups:
                     continue
                 if annotation.get('source_dataset') != 'FOCUS' or annotation.get('source_license') != 'CC-BY-4.0':
                     continue
@@ -1461,39 +1511,19 @@ def export_chamber_training_dataset(authorization: str | None = Header(None)):
                 if str(item['patient_id']) != str(document.get('patient_id')) or str(item['visit_id']) != str(document.get('visit_id')):
                     continue
                 try:
-                    pixels, metadata = load_image(path)
-                    x, y, width, height = annotation['bounds']
-                    panel = np.asarray(pixels)[y:y + height, x:x + width]
-                    if panel.size == 0:
-                        continue
-                    mask = rasterize_chamber_contours(
-                        annotation['contours'], (metadata['width'], metadata['height']), annotation['bounds'])
+                    pixels, _ = load_image(path)
+                    verify_focus_source(archive_path(), annotation['source_image_id'], pixels)
+                    write_sample(output, annotation, decisions[-1], pixels)
                 except (OSError, ValueError, KeyError, TypeError):
                     continue
-                sample_id = sha256(annotation_id.encode('ascii')).hexdigest()[:20]
-                image_name, mask_name = f'images/{sample_id}.png', f'masks/{sample_id}.png'
-                output.writestr(image_name, png_bytes(panel))
-                output.writestr(mask_name, png_bytes(mask))
-                samples.append({
-                    'annotation_id': annotation_id,
-                    'image': image_name,
-                    'mask': mask_name,
-                    'patient_group_id': annotation['patient_group_id'],
-                    'review_status': 'approved',
-                    'reviewer': decisions[-1]['reviewer'],
-                    'reviewed_at': decisions[-1]['timestamp'].isoformat() if hasattr(decisions[-1]['timestamp'], 'isoformat') else str(decisions[-1]['timestamp']),
-                    'source_dataset': 'FOCUS',
-                    'source_license': 'CC-BY-4.0',
-                    'source_image_id': annotation['source_image_id'],
-                    'anatomical_view': annotation['anatomical_view'],
-                    'cardiac_phase': annotation['cardiac_phase'],
-                })
         if not samples:
-            raise HTTPException(404, 'No current, approved FOCUS chamber annotations are available to export')
+            raise HTTPException(404, 'No current, approved FOCUS masks with verified patient grouping are available to export')
         dataset_manifest = {
             'format_version': 1,
             'dataset': 'FOCUS',
+            'source_url': SOURCE_URL,
             'license': 'CC-BY-4.0',
+            'patient_grouping': grouping_provenance,
             'class_mapping': CLASS_MAPPING,
             'class_mapping_verified': True,
             'mapping_source': 'Reviewer-drawn named chamber contours; background is unpainted panel area',
@@ -2010,3 +2040,8 @@ def research_model_evaluation():
     from .research_status import model_evaluation
 
     return model_evaluation()
+
+
+from .focus_review import router as focus_review_router
+
+router.include_router(focus_review_router)
