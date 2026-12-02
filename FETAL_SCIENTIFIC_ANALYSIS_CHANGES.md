@@ -805,3 +805,100 @@ Local [nine-panel contact sheet](/Users/user/echo-ai-models/biomedical-audit.JHF
 **Correction.** `backend/fetal_ai/routes.py`, `review_chamber_classes` and `get_analysis`, now call `assess_prediction_quality(labels, background)` using the authenticated mapping for both save and reload. That NumPy check tests the same class counts and perimeter pixels with the confirmed definition of foreground. The dominance cutoff, boundary rule, and locked mapping checks remain in force. `frontend/src/components/FetalScientificGraphs.jsx`, `ChamberClassReview`, lets a reviewer submit a changed background for that recheck and keeps a failed locked mapping in the reject flow. The browser displayed the updated review instruction. The running backend was kept read-only for the patient audit and the corrected Python route was verified in an isolated test, with 14 focused backend checks, 23 frontend graph checks, and a successful build. The regression rejects a real foreground pixel at the edge even after background correction.
 
 **Training and evaluation dependency.** FOCUS supplies expert heart/thorax masks. No authorised local dataset supplied original indexed LV/RV/LA/RA/background masks with patient groups and independent test cases, or calibrated measurement-specific landmark endpoints. The existing U-Net and landmark model were therefore left untrained in this audit. FETUS 2026 is a relevant candidate for anatomical segmentation. Its public baseline describes encoder weights and labelled masks in a separately distributed dataset. A challenge implementation documents the required data agreement and lists its trained segmentation weights as pending. FetalCLIP reports a separately trained four-chamber decoder on private GE data. GRIT-OBB provides oriented boxes, which cannot be used as area masks or diameter endpoints. [FETUS baseline](https://github.com/Cola-shao/FETUS-Challenge-ISBI2026). [Terms and checkpoint status](https://github.com/hwu918945-alt/isbi-2026-FETUS-Semi-Seg-CHDClassification). [FetalCLIP paper](https://pmc.ncbi.nlm.nih.gov/articles/PMC13642926/). [GRIT-OBB paper](https://www.mdpi.com/2306-5354/13/11/1301).
+
+## Measurement-card view and model gating correction
+
+| File and function | Change and purpose | Verification |
+| --- | --- | --- |
+| `backend/fetal_ai/routes.py`, `response`, `calculate_landmark_measurement` | The analysis response supplies the backend's `LANDMARK_VIEWS` mapping and whether an evaluated landmark manifest is configured. Axis measurements require a vertex and two direction points. Distance measurements reject an extra reference point. This keeps each measurement attached to an appropriate view and prevents a two-point distance from being stored as an angle. | Backend suite ran 88 tests. 85 passed; three Google authentication tests errored because `google-auth` is declared in `requirements.txt` but missing from the local Python environment. Relevant measurement, inference, persistence and graph backend cases passed. |
+| `frontend/src/components/FetalLandmarks.jsx`, `FetalScientificGraphs.jsx`, `FetalScientificAnalysis.jsx`, `ScientificBarChart.jsx` | Filter landmark choices by the backend view map, show model inference only when an evaluated manifest is configured, clear unfinished marks when the view or panel changes, draw cardiac-axis rays from their shared vertex, and attach axis tools to the axis card. Panel-specific FOCUS output stays associated with its source image and region while other panels are selected. The seven existing cards and their evidence gates remain. | Frontend suite passed 30/30 and the production build passed. Browser opened the analysis route but could not reach the cards: the selected test patient's visit selector returned no options. No patient annotation or measurement was saved. |
+| `render.yaml`, `README.md`, Render Blueprint setup | The frontend static service uses the documented relative `./dist` publish path and reproducible `npm ci` build. Removed `region` from the static service, where Render does not support it. Clarified that `staticPublishPath` and `routes` belong to a Render Blueprint's `runtime: static` service, not the backend web-service form. | Ruby YAML parsing and a structural check passed. Render's current Blueprint reference lists both properties for static sites. The repository file is valid as a Render Blueprint; the reported validation message is consistent with using a non-Blueprint or web-service-only schema. |
+
+## Research model training readiness audit — 2 December 2026
+
+The reviewed FCU manifest at `/Users/user/echo-ai-models/fcu-view-annotation/annotations.csv` contains 150 existing images and 30 sample folders. All 150 anatomical-view labels, reviewer identities and patient IDs remain blank; all rows are unverified. `verified_rows()` correctly rejects the manifest with `No verified views with confirmed patient grouping`. The current ResNet18 artifact remains a file-slot pilot (48% held-out file-slot accuracy) and is disabled for anatomical inference. Sample-folder IDs are not accepted as patient IDs.
+
+No five-class chamber `dataset.json` or landmark `landmark-dataset.json` was found under `~/echo-ai-models`. The FOCUS dataset contains whole-heart/thorax masks and cannot supply LV, RV, LA, RA, valve, vessel or cardiac-axis labels. Therefore no chamber or landmark training or independent anatomical evaluation was run. No model weights or predictions were modified. Existing FOCUS v3 remains available for its heart/thorax research workflow; its prior held-out metrics are documented above.
+
+Focused software regression: `test_fcu_views`, `test_chamber_training_pipeline`, `test_landmark_pipeline` and `test_model_evidence_gates` passed **24/24**. The synthetic training tests verify software mechanics only; they are not anatomical performance results. Completing the labels requires a qualified reviewer to classify the FCU views, confirm patient grouping, and provide reviewed four-chamber masks and measurement-specific landmark coordinates with acquisition/calibration metadata. A cardiologist must separately approve the evaluation protocol and validation conclusions.
+
+## Source linkage and model robustness audit — 2 December 2026
+
+### FOCUS-to-FETAL_PLANES source linkage
+
+**File: `backend/fetal_ai/link_focus_planes.py`**  
+**Functions:** `decoded_image_hash`, `read_source_metadata`, `index_source_images`, `link_rows`, `build_linkage_report`.
+
+```python
+if len(candidates) == 1 and candidates[0]["patient_id"]:
+    result.update({"patient_id": patient, "match_status": "matched_unique"})
+elif len(candidates) > 1:
+    result["match_status"] = "ambiguous_multiple_source_images"
+```
+
+The helper hashes the decoded grayscale pixels and image shape, then matches them to the official source metadata. It assigns a patient group only for one exact pixel match with a documented patient number. Ambiguous and unmatched images retain blank patient IDs. NumPy handles canonical pixel arrays and Pandas handles the metadata/report table.
+
+**File: `backend/tests/test_fetal_planes_linkage.py`**  
+Four tests cover equivalent decoded grayscale pixels across PNG modes, unique documented patient recovery, duplicate-source ambiguity, and unmatched images. **Result: 4/4 passed.**
+
+The official [FETAL_PLANES_DB record](https://zenodo.org/records/3904280) documents 12,400 broad screening images with patient and acquisition metadata, but its six labels do not distinguish specific cardiac views. The 2.1 GB archive is not present locally. Shell retrieval timed out with curl exit 28, and the browser request to Zenodo also timed out. Therefore no real-image match counts or patient groups are claimed, and no linkage CSV was generated. The module is ready to produce matched, unmatched and ambiguous rows once the official archive is available.
+
+### FOCUS v3 preprocessing robustness
+
+**File: `backend/fetal_ai/validate_focus_robustness.py`**  
+**Functions:** `prepare_variant`, `restore_mask`, `evaluate`, `_save_first_case`, `_save_graph`.
+
+```python
+rows = np.arange(source_height) * height // source_height
+columns = np.arange(source_width) * width // source_width
+return cropped[rows[:, None], columns] != 0
+```
+
+The audit evaluates the existing FOCUS checkpoint across production 384px letterboxing, 256px/512px letterboxing, 384px stretch, z-score normalization, PNG re-encoding and JPEG quality 95/80. The mask restoration now uses the same floor-index coordinate transform as production inference. Each variant reports heart/thorax Dice and IoU, QC coverage, QC-gated ratio error, and mask difference from production. It does not change the checkpoint, quality gates or application data.
+
+The graph is a dependency-free SVG, and the original/reference/prediction comparison is a PNG contact sheet. Missing ratio results remain labelled as unavailable rather than being drawn as zero.
+
+**File: `backend/tests/test_focus_robustness.py`**  
+Six tests cover all preprocessing output shapes, original-coordinate restoration, parity with the production floor-index transform, edge/containment rejection, Dice/IoU calculations and SVG missing-data rendering. **Result: 6/6 passed.**
+
+The actual configured checkpoint was `FOCUS focus-v2 384px fine-tuned from 256px checkpoint; best validation epoch 26`, SHA-256 `d80d80ddda885781c340702b738da0377e4fc48771a2b9d431c3eb3226a37a90`. It was evaluated on the existing 50-image FOCUS test partition already used for prior model evaluation; this is a preprocessing robustness experiment, not independent or clinical validation.
+
+| Input pipeline | Heart Dice / IoU | Thorax Dice / IoU | Ratio MAE (pp) | QC eligible |
+| --- | ---: | ---: | ---: | ---: |
+| Production letterbox 384 | 0.9099 / 0.8370 | 0.9386 / 0.8865 | 2.5119 | 50/50 |
+| Letterbox 256 | 0.8663 / 0.7814 | 0.9357 / 0.8829 | 2.5056 | 48/50 |
+| Letterbox 512 | 0.8748 / 0.7822 | 0.8899 / 0.8070 | 2.8800 | 50/50 |
+| Stretch 384 | 0.8352 / 0.7281 | 0.8719 / 0.7805 | 3.0266 | 49/50 |
+| Z-score letterbox 384 | 0.7139 / 0.5874 | 0.7968 / 0.6821 | 4.5020 | 29/50 |
+| PNG round-trip | 0.9099 / 0.8370 | 0.9386 / 0.8865 | 2.5119 | 50/50 |
+| JPEG quality 95 | 0.9099 / 0.8369 | 0.9385 / 0.8864 | 2.5120 | 50/50 |
+| JPEG quality 80 | 0.9099 / 0.8370 | 0.9384 / 0.8862 | 2.5044 | 50/50 |
+
+**Actual uploaded JPEG, Panel 2:** The active FOCUS checkpoint ran at `[1, 1, 384, 384]`; predicted cardiac area was 2,439 pixels, thoracic area 7,436 pixels, and the contained research ratio was 32.7999%. No calibration was present, so the areas remain pixel². Existing checkpoint evaluation metadata reports 50 prior test images, mean heart Dice 0.90975, thorax Dice 0.94098 and ratio MAE 2.5032 pp. The current production-path re-evaluation reports heart Dice 0.90992, thorax Dice 0.93859 and ratio MAE 2.5119 pp. The small differences are explained by metric geometry: the training-time `evaluation.json` computes overlap on the 384px letterbox grid, while this audit restores masks to each original image's pixel coordinates, matching application inference. The audit report is `~/echo-ai-models/focus-v3-384/robustness/focus-robustness.json`.
+
+### DPC-MSGATNet actual-panel investigation
+
+The existing DPC checkpoint `~/echo-ai-models/dpc-msgatnet/author-checkpoint.pth` (SHA-256 `71c0a03ef653d153976c02d32c004c4df34ef32af43e3e251a5649db90ff8aa8`) ran on the source-caption-confirmed four-chamber Panel 2, source bounds `[148, 0, 143, 149]`. The output tensor was `[1, 5, 224, 224]`; after resizing to original panel coordinates, numerical class counts were `0: 19955`, `1: 156`, `2: 461`, `3: 291`, `4: 444`. Numeric class 0 occupied 93.65% and touched the image edge. Under the configured unverified map this fails the existing 80% dominance and edge checks, so anatomical measurements stay withheld. Class 0 had one connected component; classes 1–4 each had two small components. This establishes a poor/uncertain output on this JPEG, but does not establish the semantic cause. No expert-labelled indexed mask exists locally to confirm the class mapping or compute chamber Dice/IoU.
+
+The original panel, model-preprocessed panel, predicted indexed mask, numeric-only overlay and JSON report were saved outside the application under `~/echo-ai-models/biomedical-audit.JHFwSi/dpc-panel2-investigation/`. Numeric IDs are shown without assigning chamber names. The patient database and persisted annotations were not touched.
+
+### SonoNet and other dataset audit
+
+The [SonoNet PyTorch repository](https://github.com/rdroste/SonoNet_PyTorch) documents SN16/SN32/SN64 and a 14-class plane classifier. Its test preprocessing crops rows 115–734 and columns 81–874, resizes to 224×288, averages RGB to grayscale, then subtracts mean and divides by standard deviation (scaled by 255). The labels include 3VV, 4CH, abdomen, LVOT and RVOT, but not 3VT, five-chamber, ductal arch or chamber masks. The local checkpoint search found no SonoNet `.pth`/`.npz` file. The PyTorch repository has no published license in its repository listing; the separate original [SonoNet weights repository](https://github.com/baumgach/SonoNet-weights) is Apache-2.0 and distributes Theano/Lasagne `.npz` weights. I did not run unlicensed/missing PyTorch artifacts or install the legacy framework.
+
+FetalCLIP was run fresh on all nine extracted panels using the configured non-commercial research checkpoint, SHA-256 `90916caa408baf9374ee3f8c1533463331a4ace37a13e61385e782905b35c310`. Its scores are cosine similarities, not calibrated probabilities. The top prediction matched the source label only for the short-axis Panel 5 and aortic-arch Panel 8. Panel 2 was top-ranked as Aortic arch (0.2137); Four-chamber was third (0.2001). The complete per-panel scores are in `~/echo-ai-models/biomedical-audit.JHFwSi/fetalclip-panel-comparison.json`. These remain unverified research predictions.
+
+Dataset findings: [Heartbeat](https://github.com/BCV-Uniandes/Heartbeat) provides patient-grouped view-classification images (3VT, 4C, LVOT, RVOT) behind an affiliation-verified academic access request, not chamber masks or measurement landmarks. [FETUS 2026](https://cola-shao.github.io/dataset/) describes multi-view cardiac segmentations and biometric parameters; access to its challenge data requires the challenge's access terms and was not bypassed. [FeEcho4D](https://feecho4d.github.io/Website/) describes 52 annotated 4D subjects with patient IDs, LV cavity/MYO masks, cardiac timing and spacing for non-commercial research. It does not label all four chambers, valves or great vessels, and no archive is local. No training, dataset conversion, or performance claim was made from inaccessible files.
+
+### Verification
+
+- Full backend unittest suite: **86 tests passed** after the coordinate-transform correction.
+- Focused pytest suite for robustness and source-linkage: **10 tests passed**.
+- Existing FOCUS comparison/diagnostics tests: **3 tests passed** in the research Python 3.11 environment.
+- Actual FOCUS inference: completed on the uploaded JPEG Panel 2 and all 50 existing FOCUS test images under the 8 configured preprocessing variants.
+- Actual FetalCLIP: completed on the nine extracted panels; scores and disagreement report saved as above.
+- DPC-MSGATNet: completed on actual Panel 2; invalid mask remained rejected by the unchanged QC gates.
+- SonoNet: not run; no local checkpoint and the PyTorch repository's code license is not declared.
+- FETAL_PLANES_DB linkage: software tests passed, but real matching awaits its unavailable archive.
+
+These results are software/model experiments. They do not establish clinical accuracy or cardiologist approval.
