@@ -14,6 +14,7 @@ class ParsedPage:
     page: int
     text: str
     method: str
+    layout: tuple = ()
 
 
 MEASUREMENT_PATTERNS = {
@@ -49,14 +50,15 @@ def _normalize_number(value: str) -> float:
 
 
 def parse_gestational_age(text: str) -> tuple[Optional[int], Optional[int], Optional[str]]:
+    text = text.replace("\ue09d", "+")
     candidates = list(re.finditer(
-        r"\b(?P<weeks>\d{1,2})\s*(?:weeks?|w)\s*(?:\+\s*|,\s*|\s+)(?P<days>\d{1,2})\s*(?:days?|d)(?:\s*\(s\))?",
+        r"\b(?P<weeks>\d{1,2})\s*(?:weeks?|wk|w)\s*(?:[+,]\s*)?(?P<days>\d{1,2})\s*(?:days?|d)\b(?:\s*\(s\))?",
         text,
         re.I,
     ))
     candidates.extend(re.finditer(r"\b(?P<weeks>\d{1,2})\s*\+\s*(?P<days>\d{1,2})\b", text))
     if not candidates:
-        weeks_only = list(re.finditer(r"\b(?P<weeks>\d{1,2})\s*(?:weeks?|w)\b", text, re.I))
+        weeks_only = list(re.finditer(r"\b(?P<weeks>\d{1,2})\s*(?:weeks?|wk|w)\b", text, re.I))
         valid_weeks = [match for match in weeks_only if 10 <= int(match.group("weeks")) <= 40]
         if not valid_weeks:
             return None, None, None
@@ -103,10 +105,10 @@ def parse_examination_date(text: str) -> Optional[str]:
     return None
 
 
-def _parse_any_examination_date(text: str) -> Optional[str]:
+def _parse_any_examination_date(text: str, month_first: bool = False) -> Optional[str]:
     """Read a date from a compact historical table row while retaining ISO output."""
     labeled = parse_examination_date(text)
-    if labeled:
+    if labeled and not month_first:
         return labeled
     patterns = (
         r"\b(\d{4}[/-]\d{1,2}[/-]\d{1,2})\b",
@@ -118,7 +120,10 @@ def _parse_any_examination_date(text: str) -> Optional[str]:
         if not match:
             continue
         value = match.group(1)
-        for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%d/%m/%Y", "%d-%m-%Y", "%m/%d/%Y", "%d %B %Y", "%d %b %Y"):
+        formats = ("%Y-%m-%d", "%Y/%m/%d", "%d/%m/%Y", "%d-%m-%Y", "%m/%d/%Y", "%d %B %Y", "%d %b %Y")
+        if month_first:
+            formats = ("%m/%d/%Y",) + formats
+        for fmt in formats:
             try:
                 return datetime.strptime(value, fmt).date().isoformat()
             except ValueError:
@@ -155,6 +160,12 @@ def extract_page_text(pdf_path: Path) -> List[ParsedPage]:
     with fitz.open(str(pdf_path)) as document:
         for index, page in enumerate(document, start=1):
             text = page.get_text("text").strip()
+            lines = []
+            for word in sorted(page.get_text("words"), key=lambda word: word[1]):
+                if not lines or word[1] - lines[-1][0][1] > 2.5:
+                    lines.append([])
+                lines[-1].append(word)
+            layout = tuple(tuple(sorted(line, key=lambda word: word[0])) for line in lines)
             method = "pymupdf"
             if len(text) < 40 and shutil.which("tesseract"):
                 image_path = pdf_path.parent / f".ocr-{pdf_path.stem}-{index}.png"
@@ -176,7 +187,7 @@ def extract_page_text(pdf_path: Path) -> List[ParsedPage]:
                     pass
                 finally:
                     image_path.unlink(missing_ok=True)
-            pages.append(ParsedPage(page=index, text=text, method=method))
+            pages.append(ParsedPage(page=index, text=text, method=method, layout=layout))
     return pages
 
 
@@ -326,10 +337,10 @@ def _extract_findings(text: str) -> List[Dict]:
     heading_patterns = [
         ("clinical_indication", re.compile(r"^\s*(?:indication|reason for examination)\b\s*[:\-]?\s*(.*)$", re.I)),
         ("diagnosis", re.compile(r"^\s*(?:reported diagnosis|diagnosis)\b\s*[:\-]?\s*(.*)$", re.I)),
-        ("recommendation", re.compile(r"^\s*recommendations?\b\s*[:\-]?\s*(.*)$", re.I)),
+        ("recommendation", re.compile(r"^\s*(?:recommendations?|follow-up)\b\s*[:\-]?\s*(.*)$", re.I)),
         ("impression", re.compile(r"^\s*(?:clinical impression|impression|conclusions?)\b\s*[:\-]?\s*(.*)$", re.I)),
         ("cardiac_finding", re.compile(r"^\s*(?:cardiac findings?|cardiac anatomy|cardiac assessment|fetal cardiac(?: findings?| assessment)?|fetal echocardiography)\b\s*[:\-]?\s*(.*)$", re.I)),
-        ("anatomical_finding", re.compile(r"^\s*(?:anatomical findings?|anatomy)\s*:\s*(.*)$", re.I)),
+        ("anatomical_finding", re.compile(r"^\s*(?:anatomical findings?|fetal anatomy|anatomy)\b\s*[:\-]?\s*(.*)$", re.I)),
         ("medical_description", re.compile(r"^\s*(?:comments?|observations?|findings?)\b\s*[:\-]?\s*(.*)$", re.I)),
     ]
     boundary_pattern = re.compile(
@@ -357,17 +368,19 @@ def _extract_findings(text: str) -> List[Dict]:
     for position, (index, finding_type, inline_text) in enumerate(headings):
         end = headings[position + 1][0] if position + 1 < len(headings) else len(lines)
         content = [inline_text] if inline_text else []
+        source_lines = [lines[index].strip()]
         for line in lines[index + 1:end]:
             if boundary_pattern.match(line):
                 break
             if line.strip():
                 content.append(line.strip())
+                source_lines.append(line.strip())
         finding_text = " ".join(content).strip()
         if finding_text:
             findings.append({
                 "finding_type": finding_type,
                 "finding_text": finding_text,
-                "source_evidence": "\n".join([lines[index].strip(), *[line.strip() for line in lines[index + 1:end] if line.strip()]])[:500],
+                "source_evidence": "\n".join(source_lines)[:500],
             })
 
     for line in lines:
@@ -391,22 +404,22 @@ def _extract_findings(text: str) -> List[Dict]:
     return list(unique.values())
 
 
-def _extract_delimited_measurement_table(page: ParsedPage) -> List[Dict]:
+def _extract_delimited_measurement_table(page: ParsedPage, month_first=False) -> List[Dict]:
     """Extract compact historical rows when the report provides explicit column headers."""
     lines = page.text.splitlines()
     measurements: List[Dict] = []
     number_pattern = re.compile(r"[+-]?[0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]+)?|[+-]?[0-9]+(?:[.,][0-9]+)?")
 
     def split_cells(line: str) -> List[str]:
-        if "|" in line:
-            return [cell.strip() for cell in line.split("|")]
         if "\t" in line:
             return [cell.strip() for cell in line.split("\t")]
+        if "|" in line:
+            return [cell.strip() for cell in line.strip().strip("|").split("|")]
         return []
 
     for header_index, header_line in enumerate(lines):
         headers = split_cells(header_line)
-        if len(headers) < 4:
+        if len(headers) < 3:
             continue
         if any(number_pattern.search(header) for header in headers):
             continue
@@ -426,17 +439,17 @@ def _extract_delimited_measurement_table(page: ParsedPage) -> List[Dict]:
             if re.search(r"\b(?:efw|estimated fetal weight|fetal weight)\b", header):
                 name = "EFW"
             else:
-                for candidate in ("BPD", "HC", "AC", "FL", "CRL"):
+                for candidate in ("BPD", "HC", "AC", "FL", "HL", "CRL", "FHR"):
                     if re.search(rf"\b{candidate}\b", header, re.I):
                         name = candidate
                         break
             if name:
-                unit_match = re.search(r"\b(kg|g|mm|cm)\b", header)
-                unit = unit_match.group(1).lower() if unit_match else ("g" if name == "EFW" else "mm")
+                unit_match = re.search(r"\b(kg|g|mm|cm|bpm)\b", header)
+                unit = unit_match.group(1).lower() if unit_match else {"EFW": "g", "FHR": "bpm"}.get(name, "mm")
                 columns.append((index, "measurement", name, unit))
 
         measurement_columns = [column for column in columns if column[1] == "measurement"]
-        if len(measurement_columns) < 2 or not any(column[1] in {"ga", "date"} for column in columns):
+        if not measurement_columns or not any(column[1] in {"ga", "date"} for column in columns):
             continue
         ga_column = next((column[0] for column in columns if column[1] == "ga"), None)
 
@@ -455,7 +468,7 @@ def _extract_delimited_measurement_table(page: ParsedPage) -> List[Dict]:
                     continue
                 cell = cells[index]
                 if role == "date":
-                    exam_date = _parse_any_examination_date(cell)
+                    exam_date = _parse_any_examination_date(cell, month_first)
                 elif role == "ga":
                     gestational_weeks, gestational_days, _ = parse_gestational_age(cell)
                 elif role == "percentile":
@@ -465,11 +478,12 @@ def _extract_delimited_measurement_table(page: ParsedPage) -> List[Dict]:
                 elif role == "measurement":
                     value_match = number_pattern.search(cell)
                     if value_match:
-                        row_values.append((name, _normalize_number(value_match.group(0)), unit))
+                        inline_percentile = re.search(r"\|\s*([0-9]+(?:[.,][0-9]+)?)\s*%", cell)
+                        row_values.append((name, _normalize_number(value_match.group(0)), unit, inline_percentile))
 
             if not row_values or (exam_date is None and gestational_weeks is None):
                 continue
-            for name, original_value, original_unit in row_values:
+            for name, original_value, original_unit, inline_percentile in row_values:
                 value = original_value
                 normalized_unit = original_unit
                 if original_unit == "kg":
@@ -484,7 +498,7 @@ def _extract_delimited_measurement_table(page: ParsedPage) -> List[Dict]:
                     "unit": normalized_unit,
                     "original_value": original_value,
                     "original_unit": original_unit,
-                    "reported_percentile": percentile if name == "EFW" else None,
+                    "reported_percentile": _normalize_number(inline_percentile.group(1)) if inline_percentile else (percentile if name == "EFW" else None),
                     "gestational_weeks": gestational_weeks,
                     "gestational_days": gestational_days,
                     "gestational_decimal": (gestational_weeks + gestational_days / 7) if gestational_weeks is not None and gestational_days is not None else None,
@@ -498,10 +512,118 @@ def _extract_delimited_measurement_table(page: ParsedPage) -> List[Dict]:
     return measurements
 
 
+def _visual_text(words) -> str:
+    return " ".join(word[4] for word in words)
+
+
+def _sonio_history(page: ParsedPage) -> List[Dict]:
+    for index, line in enumerate(page.layout):
+        header = _visual_text(line)
+        if not re.search(r"^Exam date\s+GA\b", header, re.I):
+            continue
+        starts = [0, 2] + [i for i, word in enumerate(line) if word[4].upper() in
+                            {"BPD", "HC", "AC", "FL", "HL", "CRL", "EFW", "FHR"}]
+        headers = [line[start:end] for start, end in zip(starts, starts[1:] + [len(line)])]
+        centers = [(cell[0][0] + cell[-1][2]) / 2 for cell in headers]
+        boundaries = [(left + right) / 2 for left, right in zip(centers, centers[1:])]
+        text_rows = ["\t".join(_visual_text(cell) for cell in headers)]
+        for row in page.layout[index + 1:]:
+            if not _parse_any_examination_date(row[0][4]):
+                break
+            cells = [[] for _ in headers]
+            for word in row:
+                column = sum(word[0] >= edge for edge in boundaries)
+                cells[column].append(word)
+            text_rows.append("\t".join(_visual_text(cell) for cell in cells))
+        return _extract_delimited_measurement_table(ParsedPage(page.page, "\n".join(text_rows), page.method), month_first=True)
+    return []
+
+
+def _report_dating(pages: List[ParsedPage], report_format: str) -> Dict:
+    dating = {}
+    for page in pages:
+        if report_format == "astraia_apollo_growth_scan":
+            # Restrict dating candidates to the explicit dating labels. A
+            # history threshold such as parity >=24 weeks is never an exam GA.
+            lines = page.text.splitlines()
+        elif report_format == "sonio_ultrasound_report":
+            lines = [_visual_text(line) for line in page.layout] or page.text.splitlines()
+        else:
+            lines = page.text.splitlines()
+        apollo_table_end = -1
+        for index, line in enumerate(lines):
+            if report_format == "astraia_apollo_growth_scan" and re.fullmatch(
+                r"\s*Gestational age(?:\s+EDD)?\s*", line, re.I,
+            ):
+                apollo_table_end = index + 4
+                continue
+            label = re.match(
+                r"^\s*(?P<label>U\s*/?\s*S|ultrasound|GA\s+by\s+ultrasound|"
+                r"LMP|(?:last\s+(?:menstrual\s+)?period)|(?:GA\s+)?by\s+dates|assigned\s+dating)"
+                r"(?=\s|:|$)", line, re.I,
+            )
+            if label:
+                if report_format == "astraia_apollo_growth_scan" and index > apollo_table_end and not re.match(
+                    r"\s*(?:GA\s+)?by\s+dates\b|\s*GA\s+by\s+ultrasound\b", line, re.I,
+                ):
+                    continue
+                label_text = label.group("label").lower().replace(" ", "")
+                basis = "ultrasound" if label_text in {"us", "u/s", "ultrasound", "gabyultrasound"} else (
+                    "assigned" if label_text == "assigneddating" else "by_dates"
+                )
+                value_text = line[label.end():]
+            elif report_format == "astraia_apollo_growth_scan":
+                heading = re.match(r"^\s*(?:gestational age|GA)\s*[:=]\s*(.+)$", line, re.I)
+                prev_lines = lines[max(0, index - 2):index]
+                under_heading = any(re.fullmatch(r"\s*Gestational age\s*", old, re.I) for old in prev_lines)
+                if heading:
+                    basis, value_text = "reported", heading.group(1)
+                elif under_heading and re.match(r"^\s*\d{1,2}\s*(?:weeks?|wk|w)\b", line, re.I):
+                    basis = "ultrasound" if re.search(r"\bfrom\s*CRL\b", line, re.I) else "reported"
+                    value_text = line
+                else:
+                    if line.strip():
+                        apollo_table_end = -1
+                    continue
+            else:
+                continue
+            weeks, days, _ = parse_gestational_age(value_text)
+            if weeks is None:
+                continue
+            evidence = {"weeks": weeks, "days": days, "source_page": page.page, "source_evidence": line.strip()}
+            if basis not in dating:
+                dating[basis] = evidence
+            elif (dating[basis]["weeks"], dating[basis]["days"]) != (weeks, days):
+                dating[basis]["conflicting"] = True
+    return dating
+
+
 def parse_pdf(pdf_path: Path) -> Dict:
     pages = extract_page_text(pdf_path)
+    text = "\n".join(page.text for page in pages)
+    if detect_document_format(text) == "sonio_ultrasound_report" and not _is_research_document(text):
+        starts = [
+            index for index, page in enumerate(pages)
+            if re.search(r"\bex(?:am|amination)\s+date\s*:", page.text, re.I)
+            and re.search(r"\bsonio", page.text, re.I)
+        ]
+        if len(starts) > 1:
+            cases = [_parse_pages(pages[start:end], "sonio_ultrasound_report")
+                     for start, end in zip(starts, starts[1:] + [len(pages)])]
+            return {
+                "document_format": "sonio_ultrasound_report",
+                "page_count": len(pages),
+                "cases": cases,
+                "measurements": [], "findings": [],
+                "identity_ambiguous": True, "manual_review_required": True,
+                "research_document": False, "gestational_age": None, "examination_date": None,
+            }
+    return _parse_pages(pages)
+
+
+def _parse_pages(pages: List[ParsedPage], format_hint=None) -> Dict:
     full_text = "\n".join(page.text for page in pages)
-    combined_format = detect_document_format(full_text)
+    combined_format = format_hint or detect_document_format(full_text)
     research_document = _is_research_document(full_text)
     measurements: List[Dict] = []
     findings: List[Dict] = []
@@ -516,6 +638,30 @@ def parse_pdf(pdf_path: Path) -> Dict:
     multiple_dated_rows = any(_has_multiple_dated_gestational_contexts(page.text) for page in pages)
     document_ga_summary = document_ga if len(page_gestations) <= 1 and not multiple_dated_rows else (None, None, None)
     document_date_summary = document_date if len(document_dates) <= 1 else None
+    sonio = combined_format == "sonio_ultrasound_report"
+    if sonio:
+        date_lines = [_visual_text(line) for page in pages for line in page.layout] or full_text.splitlines()
+        header_dates = {
+            _parse_any_examination_date(line, month_first=True)
+            for line in date_lines
+            if re.search(r"\bex(?:am|amination)\s+date\s*:\s*\d", line, re.I)
+        } - {None}
+        if header_dates:
+            document_dates = header_dates
+            document_date_summary = next(iter(header_dates)) if len(header_dates) == 1 else None
+    dating = _report_dating(pages, combined_format)
+    dating_basis = next((basis for basis in ("assigned", "ultrasound", "by_dates", "reported")
+                         if basis in dating and not dating[basis].get("conflicting")), None)
+    layout_rows = [row for page in pages for row in _sonio_history(page)] if combined_format == "sonio_ultrasound_report" else []
+    reported_ages = {
+        row["examination_date"]: (row["gestational_weeks"], row["gestational_days"], row["ga_evidence"])
+        for row in layout_rows if row["examination_date"] and row["gestational_weeks"] is not None
+    }
+    if combined_format == "astraia_apollo_growth_scan" or (combined_format == "sonio_ultrasound_report" and (dating or layout_rows)):
+        current_age = dating.get(dating_basis)
+        document_ga_summary = (current_age["weeks"], current_age["days"], current_age["source_evidence"]) if current_age else (None, None, None)
+        if document_date_summary in reported_ages:
+            document_ga_summary = reported_ages[document_date_summary]
 
     if research_document:
         return {
@@ -550,9 +696,18 @@ def parse_pdf(pdf_path: Path) -> Dict:
             exam_date = next(iter(page_dates))
         if exam_date is None and len(document_dates) <= 1:
             exam_date = document_date_summary
+        if sonio and document_date_summary:
+            exam_date = document_date_summary
+        use_report_dating = combined_format == "astraia_apollo_growth_scan" or (
+            combined_format == "sonio_ultrasound_report" and bool(dating or layout_rows)
+        )
+        if use_report_dating:
+            fallback_age = document_ga_summary if exam_date == document_date_summary else (None, None, None)
+            ga_weeks, ga_days, ga_evidence = reported_ages.get(exam_date, fallback_age)
+        measurement_text = "\n".join(_visual_text(line) for line in page.layout) if sonio and page.layout else page.text
         for name, (pattern, default_unit) in MEASUREMENT_PATTERNS.items():
             records = []
-            for match in re.finditer(pattern, page.text, re.I):
+            for match in re.finditer(pattern, measurement_text, re.I):
                 records.append({
                     "value": match.group(1),
                     "unit": match.group(2).lower() if match.lastindex and match.lastindex >= 2 and match.group(2) else None,
@@ -561,7 +716,7 @@ def parse_pdf(pdf_path: Path) -> Dict:
                     "source": None,
                 })
             if not records and name == "EFW":
-                lines = page.text.splitlines()
+                lines = measurement_text.splitlines()
                 for index, line in enumerate(lines):
                     if not re.search(r"\b(?:EFW|estimated fetal weight|fetal weight)\b", line, re.I):
                         continue
@@ -572,8 +727,8 @@ def parse_pdf(pdf_path: Path) -> Dict:
                             re.I,
                         )
                         if separated_value:
-                            start = page.text.find(line)
-                            value_start = page.text.find(value_line, start)
+                            start = measurement_text.find(line)
+                            value_start = measurement_text.find(value_line, start)
                             records = [{
                                 "value": separated_value.group(1),
                                 "unit": separated_value.group(2).lower(),
@@ -600,22 +755,26 @@ def parse_pdf(pdf_path: Path) -> Dict:
                     normalized_value *= 10
                     unit = "mm"
 
-                line_start = page.text.rfind("\n", 0, record["start"]) + 1
-                line_end = page.text.find("\n", record["end"])
+                line_start = measurement_text.rfind("\n", 0, record["start"]) + 1
+                line_end = measurement_text.find("\n", record["end"])
                 if line_end < 0:
-                    line_end = len(page.text)
-                row_text = record["source"] or page.text[line_start:line_end].strip()
-                row_ga = parse_gestational_age(row_text)
-                row_date = _parse_any_examination_date(row_text)
+                    line_end = len(measurement_text)
+                row_text = record["source"] or measurement_text[line_start:line_end].strip()
+                row_ga = (None, None, None) if use_report_dating else parse_gestational_age(row_text)
+                row_date = _parse_any_examination_date(row_text, month_first=sonio)
                 row_weeks, row_days, row_ga_evidence = row_ga
                 if row_weeks is None:
                     row_weeks, row_days, row_ga_evidence = ga_weeks, ga_days, ga_evidence
                 measurement_date = row_date or exam_date
+                if use_report_dating and measurement_date != exam_date:
+                    row_weeks, row_days, row_ga_evidence = reported_ages.get(measurement_date, (None, None, None))
 
-                next_match_start = records[record_index + 1]["start"] if record_index + 1 < len(records) else len(page.text)
+                next_match_start = records[record_index + 1]["start"] if record_index + 1 < len(records) else len(measurement_text)
                 percentile_end = min(record["end"] + 300, next_match_start)
-                percentile_window = page.text[record["end"]:percentile_end]
-                percentile_match = re.search(r"\b(?:centile|percentile|pct)\b[^0-9\n]*([0-9]{1,3}(?:[.,][0-9]+)?)", percentile_window, re.I)
+                percentile_window = measurement_text[record["end"]:percentile_end]
+                percentile_match = re.search(r"\b(?:centile|percentile|pct)\b[^0-9\n]*([0-9]{1,3}(?:[.,][0-9]+)?)", percentile_window, re.I) if name == "EFW" else None
+                if sonio and name == "EFW":
+                    percentile_match = re.search(r"([0-9]+(?:[.,][0-9]+)?)\s*%\s*$", row_text)
                 percentile = _normalize_number(percentile_match.group(1)) if percentile_match else None
                 measurements.append({
                     "measurement_name": name,
@@ -635,14 +794,16 @@ def parse_pdf(pdf_path: Path) -> Dict:
                     "review_status": "pending",
                 })
 
-        measurements.extend(_extract_delimited_measurement_table(page))
+        measurements.extend(_extract_delimited_measurement_table(page, month_first=sonio))
 
         for measurement in _extract_doppler_measurements(page.text):
             doppler_date = _parse_any_examination_date(measurement.get("source_evidence", "")) or exam_date
-            row_ga = parse_gestational_age(measurement.get("source_evidence", ""))
+            row_ga = (None, None, None) if use_report_dating else parse_gestational_age(measurement.get("source_evidence", ""))
             doppler_weeks, doppler_days, doppler_ga_evidence = row_ga
             if doppler_weeks is None:
                 doppler_weeks, doppler_days, doppler_ga_evidence = ga_weeks, ga_days, ga_evidence
+            if use_report_dating and doppler_date != exam_date:
+                doppler_weeks, doppler_days, doppler_ga_evidence = reported_ages.get(doppler_date, (None, None, None))
             measurements.append({
                 **measurement,
                 "reported_percentile": None,
@@ -677,6 +838,9 @@ def parse_pdf(pdf_path: Path) -> Dict:
             finding_groups[key] = finding
     findings = other_findings + list(finding_groups.values())
 
+    table_values = {(row["examination_date"], row["measurement_name"], row["numerical_value"], row["unit"]) for row in layout_rows}
+    measurements = layout_rows + [row for row in measurements if
+        (row["examination_date"], row["measurement_name"], row["numerical_value"], row["unit"]) not in table_values]
     deduplicated_measurements = {}
     for measurement in measurements:
         key = (
@@ -687,6 +851,12 @@ def parse_pdf(pdf_path: Path) -> Dict:
         )
         deduplicated_measurements.setdefault(key, measurement)
     measurements = list(deduplicated_measurements.values())
+    for measurement in measurements:
+        current = measurement["examination_date"] == document_date_summary
+        measurement["gestational_age_basis"] = (
+            "reported" if measurement["examination_date"] in reported_ages else dating_basis if current else None
+        )
+        measurement["gestational_ages"] = dating if current else {}
 
     no_text = not full_text.strip()
     identity_ambiguous = (
@@ -709,5 +879,7 @@ def parse_pdf(pdf_path: Path) -> Dict:
         "research_document": False,
         "identity_ambiguous": identity_ambiguous,
         "gestational_age": ({"weeks": document_ga_summary[0], "days": document_ga_summary[1]} if document_ga_summary[0] is not None else None),
+        "gestational_ages": dating,
+        "gestational_age_basis": "reported" if document_date_summary in reported_ages else dating_basis,
         "examination_date": document_date_summary,
     }

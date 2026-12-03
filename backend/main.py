@@ -583,6 +583,9 @@ def init_db():
     for column, definition in {
         'original_value': 'REAL',
         'original_unit': 'TEXT',
+        'gestational_age_basis': 'TEXT',
+        'gestational_ages': 'TEXT',
+        'review_revision': 'INTEGER NOT NULL DEFAULT 0',
     }.items():
         if column not in measurement_columns:
             c.execute(f'ALTER TABLE fetal_growth_measurements ADD COLUMN {column} {definition}')
@@ -591,6 +594,18 @@ def init_db():
     }
     if 'examination_date' not in finding_columns:
         c.execute('ALTER TABLE fetal_growth_findings ADD COLUMN examination_date TEXT')
+    c.execute('''
+        CREATE TABLE IF NOT EXISTS fetal_growth_measurement_reviews (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            measurement_id INTEGER NOT NULL REFERENCES fetal_growth_measurements(id),
+            revision INTEGER NOT NULL,
+            previous_values TEXT NOT NULL,
+            updated_values TEXT NOT NULL,
+            reason TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(measurement_id, revision)
+        )
+    ''')
     
     conn.commit()
     conn.close()

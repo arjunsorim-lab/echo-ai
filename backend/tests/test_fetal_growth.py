@@ -97,7 +97,7 @@ def test_growth_velocity_and_changes():
             "gestational_decimal": 23 + 2 / 7,
             "gestational_weeks": 23,
             "gestational_days": 2,
-            "examination_date": "2026-02-12",
+            "examination_date": "2026-02-10",
             "reported_percentile": 44,
         },
         {"measurement_name": "HC", "numerical_value": 170.1, "unit": "mm", "gestational_decimal": 19 + 4 / 7},
@@ -122,7 +122,7 @@ def test_growth_velocity_and_changes():
     assert result["heart_rate_max_bpm"] == 151
 
 
-def test_growth_requires_confirmed_distinct_scans_and_one_fetus():
+def test_growth_requires_confirmed_distinct_examinations_and_one_fetus():
     first = {
         "measurement_name": "EFW", "numerical_value": 1200, "unit": "g",
         "gestational_decimal": 28, "examination_date": "2026-01-01", "scan_id": 1,
@@ -135,7 +135,9 @@ def test_growth_requires_confirmed_distinct_scans_and_one_fetus():
     assert calculate_changes([confirmed_first, second])["growth_velocity_g_per_week"] is not None
 
     same_scan = {**second, "scan_id": 1}
-    assert calculate_changes([confirmed_first, same_scan])["growth_velocity_g_per_week"] is None
+    assert calculate_changes([confirmed_first, same_scan])["growth_velocity_g_per_week"] == 150
+    same_exam = {**same_scan, "examination_date": first["examination_date"]}
+    assert calculate_changes([confirmed_first, same_exam])["growth_velocity_g_per_week"] is None
 
     other_fetus = {**second, "fetus_id": "2"}
     assert calculate_changes([confirmed_first, other_fetus])["growth_velocity_g_per_week"] is None
@@ -471,7 +473,8 @@ def test_upload_validates_associations_and_deduplicates_without_combining_pregna
                 scan_id INTEGER, document_id INTEGER, examination_date TEXT, gestational_weeks INTEGER,
                 gestational_days INTEGER, gestational_decimal REAL, measurement_name TEXT, numerical_value REAL,
                 unit TEXT, reported_percentile REAL, original_value REAL, original_unit TEXT, source_page INTEGER,
-                source_evidence TEXT, extraction_method TEXT, review_status TEXT
+                source_evidence TEXT, extraction_method TEXT, review_status TEXT,
+                gestational_age_basis TEXT, gestational_ages TEXT
             );
             CREATE TABLE fetal_growth_findings (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, patient_id INTEGER, pregnancy_id INTEGER, fetus_id TEXT,
@@ -567,3 +570,147 @@ def test_additive_database_migration_preserves_existing_fetal_records(tmp_path):
         assert "examination_date" in finding_columns
         assert connection.execute("SELECT COUNT(*) FROM fetal_growth_measurements WHERE id = 1").fetchone()[0] == 1
         assert connection.execute("SELECT COUNT(*) FROM fetal_growth_findings WHERE id = 1").fetchone()[0] == 1
+
+
+def test_apollo_dating_survives_unrelated_obstetric_threshold(tmp_path):
+    path = tmp_path / "apollo-layout.pdf"
+    with fitz.open() as pdf:
+        pdf.new_page().insert_text((50, 50), """Apollo growth scan
+Examination date: 25 November 2024
+Gestational age EDD
+last period 33 weeks + 5 day(s) 08 January 2025
+US 33 weeks + 1 day(s) fromCRL 12 January 2025
+BPD 81.3 mm""")
+        pdf.new_page().insert_text((50, 50), """Obstetric history
+Parity (no. of pregnancies >= 24 weeks): 0
+EFW 1,662 g, percentile 3.4
+Fetal heart rate 147 bpm
+AF Index 11.2 cm""")
+        pdf.save(path)
+    result = parse_pdf(path)
+    assert {key: (value["weeks"], value["days"], value["source_page"])
+            for key, value in result["gestational_ages"].items()} == {
+        "by_dates": (33, 5, 1), "ultrasound": (33, 1, 1),
+    }
+    by_name = {row["measurement_name"]: row for row in result["measurements"]}
+    assert {(row["gestational_weeks"], row["gestational_days"]) for row in by_name.values()} == {(33, 1)}
+    assert by_name["EFW"]["numerical_value"] == 1662
+    assert by_name["EFW"]["reported_percentile"] == 3.4
+    assert by_name["FHR"]["numerical_value"] == 147
+    assert by_name["FHR"]["gestational_ages"]["by_dates"]["days"] == 5
+
+    history_only_path = tmp_path / "no-dating"
+    history_only_path.mkdir()
+    history_only = make_pdf(history_only_path, "Apollo report\nObstetric history >=24 weeks\nUS 24 weeks + 1 day\nFHR 147 bpm")
+    assert parse_pdf(history_only)["measurements"][0]["gestational_decimal"] is None
+
+
+def test_sonio_positioned_history_and_cases_stay_separate(tmp_path):
+    path = tmp_path / "sonio-layout.pdf"
+    with fitz.open() as pdf:
+        page = pdf.new_page()
+        page.insert_text((40, 50), "Sonio report\nExam Date: 05/20/2024")
+        # Separate drawing calls reproduce the flat-text extraction failure.
+        for y, cells in (
+            (130, [(40, "Exam date"), (124, "GA"), (183, "BPD (mm)"), (541, "EFW (g)")]),
+            (151, [(27, "04/23/2024"), (98, "19 WK + 4 d"), (169, "47.9 | 84%"), (523, "299 | 45%")]),
+            (172, [(27, "05/20/2024"), (98, "23 WK + 2 d"), (169, "60.9 | 90%"), (523, "584 | 44%")]),
+            (220, [(153, "FHR"), (302, "151 bpm")]),
+        ):
+            for x, value in cells:
+                page.insert_text((x, y), value, fontsize=8)
+        pdf.new_page().insert_text((40, 50), """Sonio report
+Exam Date: 05/20/2024
+U/S 05/20/2024 26 WK + 6 d
+EFW 1017 g
+FHR 158 bpm
+Findings: Four chamber view described.""")
+        pdf.save(path)
+    result = parse_pdf(path)
+    assert result["measurements"] == []
+    first, second = result["cases"]
+    efw = [row for row in first["measurements"] if row["measurement_name"] == "EFW"]
+    assert [(row["numerical_value"], row["reported_percentile"], row["gestational_days"]) for row in efw] == [
+        (299, 45, 4), (584, 44, 2),
+    ]
+    assert {row["numerical_value"] for row in first["measurements"] if row["measurement_name"] == "FHR"} == {151}
+    assert {row["numerical_value"] for row in second["measurements"] if row["measurement_name"] == "FHR"} == {158}
+    assert len(second["findings"]) == 1
+    from fastapi import UploadFile
+    result = asyncio.run(fetal_growth_routes.analyze_documents(
+        [UploadFile(filename="sonio.pdf", file=io.BytesIO(path.read_bytes()))]
+    ))
+    assert [doc["filename"] for doc in result["data"]] == ["sonio.pdf · Case 1", "sonio.pdf · Case 2"]
+
+
+def test_mismatching_intervals_are_flagged_but_observed_difference_remains():
+    first = {"measurement_name": "EFW", "numerical_value": 299, "unit": "g",
+             "gestational_decimal": 19 + 4 / 7, "examination_date": "2024-04-23",
+             "scan_id": 1, "review_status": "confirmed"}
+    second = {**first, "numerical_value": 584, "gestational_decimal": 23 + 2 / 7,
+              "examination_date": "2024-05-20"}
+    for selection in (None, examination_key(second)):
+        result = calculate_changes([first, second], selection)
+        assert result["examination_count"] == 2
+        assert result["growth_velocity_g_per_week"] is None
+        assert result["comparison"]["EFW"]["change"] == 285
+        assert result["timing_issue"] == {
+            "code": "interval_mismatch", "date_interval_days": 27, "gestational_interval_days": 26,
+        }
+    other_basis = {**second, "examination_date": "2024-05-19", "gestational_age_basis": "by_dates"}
+    result = calculate_changes([{**first, "gestational_age_basis": "ultrasound"}, other_basis])
+    assert result["growth_velocity_g_per_week"] is None
+    assert result["timing_issue"]["code"] == "dating_basis_mismatch"
+
+
+def test_saved_exams_pregnancy_creation_and_audited_correction(tmp_path, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    backend_main = importlib.import_module("main")
+    path = tmp_path / "review.sqlite"
+    monkeypatch.setattr(backend_main, "DB_PATH", str(path))
+    backend_main.init_db()
+    monkeypatch.setattr(fetal_growth_routes, "PRIVATE_STORAGE", tmp_path / "private")
+    with sqlite3.connect(path) as conn:
+        conn.execute("INSERT INTO patients (id, first_name) VALUES (10, 'Synthetic')")
+        conn.execute("INSERT INTO scans (id, patient_id, scan_type) VALUES (1, 10, 'fetal')")
+    app = FastAPI()
+    app.include_router(fetal_growth_routes.router)
+    client = TestClient(app)
+    url = "/api/fetal-growth/pregnancies"
+    assert client.post(url, json={"patient_id": 99, "fetus_id": "A", "confirmed": True}).status_code == 404
+    assert client.post(url, json={"patient_id": 10, "fetus_id": "A"}).status_code == 400
+    created = client.post(url, json={"patient_id": 10, "fetus_id": " A ", "confirmed": True})
+    assert created.json()["data"]["fetus_id"] == "A"
+    pregnancy_url = f"{url}/{created.json()['data']['id']}"
+    pdf = make_pdf(tmp_path, """Sonio report
+Historical exams
+2026-01-02 | GA 18+4 | EFW 0.245 kg | HC 151 mm
+2026-02-05 | GA 23+3 | EFW 602 g | HC 213 mm""")
+    uploaded = client.post(f"{pregnancy_url}/upload", data={"scan_id": 1}, files={
+        "files": ("sample.pdf", pdf.read_bytes(), "application/pdf"),
+    })
+    assert uploaded.json()["data"][0]["measurement_count"] == 4
+    exams = client.get(f"{pregnancy_url}/analysis").json()["data"]["examinations"]
+    assert len({exam["id"] for exam in exams}) == 2
+    selected = client.get(f"{pregnancy_url}/analysis", params={"examination_id": exams[0]["id"]}).json()
+    assert selected["data"]["analysis"]["latest"]["EFW"]["numerical_value"] == 245
+    assert client.get(f"{pregnancy_url}/analysis", params={"examination_id": "unrelated"}).status_code == 404
+    rows = client.get(f"{pregnancy_url}/measurements").json()["data"]
+    row = next(row for row in rows if row["measurement_name"] == "EFW")
+    edit_url = f"/api/fetal-growth/measurements/{row['id']}"
+    patch = {"numerical_value": 246, "gestational_days": 5, "review_status": "confirmed", "expected_revision": 0}
+    assert client.patch(edit_url, json=patch).status_code == 422
+    patch["reason"] = "Checked the original report"
+    result = client.patch(edit_url, json=patch)
+    assert result.status_code == 200
+    revised = result.json()["data"]
+    assert (revised["original_value"], revised["original_unit"], revised["source_evidence"]) == (0.245, "kg", row["source_evidence"])
+    assert revised["gestational_decimal"] == 18 + 5 / 7
+    assert client.patch(edit_url, json=patch).status_code == 409
+    history = next(item for item in client.get(f"{pregnancy_url}/measurements").json()["data"]
+                   if item["id"] == row["id"])["review_history"]
+    assert len(history) == 1
+    assert history[0]["previous_values"]["numerical_value"] == 245
+    assert history[0]["updated_values"]["numerical_value"] == 246

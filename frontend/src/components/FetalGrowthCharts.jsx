@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react'
+import { growthTimingMessage } from './fetalGrowthTiming'
 import {
   CartesianGrid,
   ResponsiveContainer,
@@ -80,6 +81,7 @@ export default function FetalGrowthCharts({ measurements = [], analysisData, sel
   }, [confirmed, activeParameter, isPreview, extractedRows])
 
   const comparisons = analysisData?.analysis?.comparison || {}
+  const timingIssue = comparisons.EFW?.timing_issue
   const biometricNames = ['EFW', 'HC', 'AC', 'BPD', 'FL', 'CRL']
   const growthChanges = biometricNames.filter((name) => comparisons[name])
   const currentVerified = selectedRows.filter((row) => row.review_status === 'confirmed' && row.numerical_value != null)
@@ -179,7 +181,9 @@ export default function FetalGrowthCharts({ measurements = [], analysisData, sel
         {comparisons.EFW ? (
           <p className="mt-2 text-sm leading-6 text-slate-700">
             Confirmed estimated fetal weight changed by {comparisons.EFW.change > 0 ? '+' : ''}{comparisons.EFW.change} g between the selected examination and the previous comparable examination.
-            {comparisons.EFW.growth_velocity_g_per_week != null ? ` The observed change rate was ${comparisons.EFW.growth_velocity_g_per_week} g/week.` : ' A change rate is unavailable because dates, gestational ages, or compatible units are missing.'}
+            {comparisons.EFW.growth_velocity_g_per_week != null
+              ? ` The observed change rate was ${comparisons.EFW.growth_velocity_g_per_week} g/week.`
+              : ` ${growthTimingMessage(timingIssue) || 'A change rate requires verified dates, gestational ages, and compatible units.'}`}
           </p>
         ) : <p className="mt-2 text-sm text-slate-500">{isPreview
           ? `${selectedRows.filter((row) => parameters.some(([name]) => name === row.measurement_name)).length} growth, biometry, and vascular observations extracted for review. Growth comparisons require verified measurements from distinct examinations.`
@@ -189,7 +193,7 @@ export default function FetalGrowthCharts({ measurements = [], analysisData, sel
       <section className="rounded-xl border border-teal-200 bg-teal-50 p-4">
         <h2 className="text-sm font-semibold text-teal-950">Growth outlook</h2>
         <p className="mt-2 text-sm leading-6 text-teal-900">
-          {enoughForObservedComparison
+          {timingIssue ? growthTimingMessage(timingIssue) : enoughForObservedComparison
             ? 'Verified data are available to describe observed measurements and changes. No future growth forecast or clinical risk estimate is produced.'
             : 'There is not enough verified, dated information for an observed growth-rate calculation. A forecast is not produced.'}
         </p>

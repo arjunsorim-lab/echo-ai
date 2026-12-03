@@ -18,10 +18,11 @@ export const fetalGrowthService = {
       headers: { 'Content-Type': 'multipart/form-data' },
     }).then((r) => r.data)
   },
-  getMeasurements: (pregnancyId) => api.get(`/fetal-growth/pregnancies/${pregnancyId}/measurements`).then((r) => r.data),
-  getAnalysis: (pregnancyId, examinationId) => api.get(`/fetal-growth/pregnancies/${pregnancyId}/analysis`, {
+  getMeasurements: (pregnancyId, signal) => api.get(`/fetal-growth/pregnancies/${pregnancyId}/measurements`, { signal }).then((r) => r.data),
+  getAnalysis: (pregnancyId, examinationId, signal) => api.get(`/fetal-growth/pregnancies/${pregnancyId}/analysis`, {
     params: examinationId ? { examination_id: examinationId } : undefined,
+    signal,
   }).then((r) => r.data),
-  getDocuments: (pregnancyId) => api.get(`/fetal-growth/pregnancies/${pregnancyId}/documents`).then((r) => r.data),
+  getDocuments: (pregnancyId, signal) => api.get(`/fetal-growth/pregnancies/${pregnancyId}/documents`, { signal }).then((r) => r.data),
   updateMeasurement: (measurementId, payload) => api.patch(`/fetal-growth/measurements/${measurementId}`, payload).then((r) => r.data),
 }

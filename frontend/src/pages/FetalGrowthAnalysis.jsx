@@ -2,6 +2,8 @@ import { useEffect, useMemo, useState } from 'react'
 import { useParams, useSearchParams } from 'react-router-dom'
 import { Activity, FileUp } from 'lucide-react'
 import { fetalGrowthService } from '../api/fetalGrowthService'
+import { loadFetalRecord } from '../api/fetalRecordLoad'
+import FetalMeasurementReview from '../components/FetalMeasurementReview'
 import FetalOverview from '../components/FetalOverview'
 import FetalCardiacAnalysis from '../components/FetalCardiacAnalysis'
 import FetalGrowthCharts from '../components/FetalGrowthCharts'
@@ -33,17 +35,22 @@ function PatientFetalGrowthAnalysis({ patientId }) {
   const [activeTab, setActiveTab] = useState('Overview')
   const [files, setFiles] = useState([])
   const [analysisPreview, setAnalysisPreview] = useState([])
+  const [previewOnly, setPreviewOnly] = useState(false)
   const [previewIndex, setPreviewIndex] = useState(0)
   const [previewExam, setPreviewExam] = useState('')
-  const [measurements, setMeasurements] = useState([])
-  const [documents, setDocuments] = useState([])
-  const [analysisData, setAnalysisData] = useState(null)
+  const [recordResult, setRecordResult] = useState(null)
+  const [loadError, setLoadError] = useState(null)
+  const [reload, setReload] = useState(0)
+  const [listLoading, setListLoading] = useState(true)
+  const [creating, setCreating] = useState(false)
+  const [saving, setSaving] = useState(false)
   const [status, setStatus] = useState('')
   const [loading, setLoading] = useState(false)
   const [selectionOpen, setSelectionOpen] = useState(false)
 
   useEffect(() => {
     let active = true
+    setListLoading(true)
     fetalGrowthService.getPregnancies(patientId).then((result) => {
       if (!active) return
       const available = result.data || []
@@ -63,6 +70,8 @@ function PatientFetalGrowthAnalysis({ patientId }) {
       }
     }).catch(() => {
       if (active) setStatus('Could not load pregnancy records.')
+    }).finally(() => {
+      if (active) setListLoading(false)
     })
     return () => { active = false }
   }, [patientId, requestedPregnancyId])
@@ -73,50 +82,83 @@ function PatientFetalGrowthAnalysis({ patientId }) {
     [pregnancies, fetusId],
   )
 
-  const refresh = async (selectedId = pregnancyId, requestedExam = selectedExamination) => {
-    if (!selectedId) return
-    setLoading(true)
-    try {
-      const [measurementResult, analysisResult, documentResult] = await Promise.all([
-        fetalGrowthService.getMeasurements(selectedId),
-        fetalGrowthService.getAnalysis(selectedId, requestedExam || undefined),
-        fetalGrowthService.getDocuments(selectedId),
-      ])
-      setMeasurements(measurementResult.data || [])
-      setAnalysisData(analysisResult.data || null)
-      setDocuments(documentResult.data || [])
-      const chosen = analysisResult.data?.analysis?.selected_examination
-      if (chosen && chosen !== requestedExam) setSelectedExamination(chosen)
-    } catch (error) {
-      setStatus(error?.response?.data?.detail || 'Could not load fetal growth analysis.')
-    } finally {
-      setLoading(false)
-    }
-  }
+  const recordKey = JSON.stringify([pregnancyId, selectedExamination, reload])
+  const currentRecord = recordResult?.key === recordKey ? recordResult : null
+  const currentError = loadError?.key === recordKey ? loadError.message : null
+  const analysisData = currentRecord?.analysis || null
+  const measurements = currentRecord?.measurements || []
+  const documents = currentRecord?.documents || []
+  const recordsLoading = Boolean(pregnancyId && !currentRecord && !currentError)
+  const busy = loading || saving || creating
+  const canSaveReport = pregnancies.some((record) => String(record.id) === pregnancyId && record.confirmed)
 
   useEffect(() => {
-    if (pregnancyId) refresh(pregnancyId, selectedExamination || undefined)
-  }, [pregnancyId, selectedExamination])
+    if (!pregnancyId) return
+    const controller = new AbortController()
+    loadFetalRecord(
+      fetalGrowthService, pregnancyId, selectedExamination || undefined, controller.signal,
+      (data) => setRecordResult({ key: recordKey, pregnancyId, ...data }),
+      (error) => {
+        setLoadError({ key: recordKey, message: error?.response?.data?.detail || 'Could not load fetal growth analysis.' })
+      },
+    )
+    return () => controller.abort()
+  }, [pregnancyId, selectedExamination, recordKey])
+
+  const selectPregnancy = (nextPregnancyId, nextFetusId) => {
+    setPregnancyId(nextPregnancyId)
+    if (nextFetusId != null) setFetusId(String(nextFetusId))
+    setSelectedExamination('')
+    setStatus('')
+    setReload((value) => value + 1)
+  }
 
   const handleFetusChange = (nextFetusId) => {
-    setFetusId(nextFetusId)
-    const matches = pregnancies.filter((pregnancy) => String(pregnancy.fetus_id) === String(nextFetusId))
-    if (!matches.some((pregnancy) => String(pregnancy.id) === String(pregnancyId))) {
-      setPregnancyId(String(matches[0]?.id || ''))
-    }
-    setSelectedExamination('')
+    const matches = pregnancies.filter((record) => String(record.fetus_id) === nextFetusId)
+    const current = matches.find((record) => String(record.id) === pregnancyId)
+    const selected = current || (matches.length === 1 ? matches[0] : null)
+    selectPregnancy(selected ? String(selected.id) : '', nextFetusId)
   }
 
   const handlePregnancyChange = (nextPregnancyId) => {
-    setPregnancyId(nextPregnancyId)
-    setSelectionOpen(false)
+    const record = pregnancies.find((item) => String(item.id) === nextPregnancyId)
+    selectPregnancy(nextPregnancyId, record?.fetus_id)
+  }
+
+  const createPregnancy = async (event) => {
+    event.preventDefault()
+    if (creating || listLoading) return
+    const form = new FormData(event.currentTarget)
+    const fetus = String(form.get('fetus_id') || '').trim()
+    if (!fetus) {
+      setStatus('Enter a fetus identifier.')
+      return
+    }
+    setCreating(true)
     setStatus('')
-    const pregnancy = pregnancies.find((item) => String(item.id) === String(nextPregnancyId))
-    if (pregnancy) setFetusId(String(pregnancy.fetus_id))
-    setSelectedExamination('')
-    setAnalysisData(null)
-    setMeasurements([])
-    setDocuments([])
+    try {
+      const result = await fetalGrowthService.createPregnancy({
+        patient_id: Number(patientId),
+        fetus_id: fetus,
+        label: String(form.get('label') || '').trim() || null,
+        confirmed: form.has('confirmed'),
+      })
+      setPregnancies((items) => [result.data, ...items])
+      selectPregnancy(String(result.data.id), result.data.fetus_id)
+      setSelectionOpen(false)
+      setStatus('Pregnancy created. You can now save reports to this record.')
+    } catch (error) {
+      setStatus(typeof error?.response?.data?.detail === 'string' ? error.response.data.detail : 'Could not create the pregnancy.')
+    } finally {
+      setCreating(false)
+    }
+  }
+
+  const showPreview = (reports) => {
+    setAnalysisPreview(reports)
+    setPreviewIndex(Math.max(0, reports.findIndex((item) => !item.error)))
+    setPreviewExam('')
+    setActiveTab('Overview')
   }
 
   const upload = async () => {
@@ -127,29 +169,27 @@ function PatientFetalGrowthAnalysis({ patientId }) {
     setLoading(true)
     setStatus('')
     try {
-      if (!pregnancies.some((record) => String(record.id) === pregnancyId && record.confirmed)) {
+      if (previewOnly || !canSaveReport) {
         const result = await fetalGrowthService.analyzeDocuments(files)
         const analysed = result.data || []
-        const firstValid = analysed.findIndex((item) => !item.error)
-        setAnalysisPreview(analysed)
-        setPreviewIndex(Math.max(0, firstValid))
-        setPreviewExam('')
-        setActiveTab('Overview')
+        showPreview(analysed)
         if (!analysed.length) setStatus('No reports were returned for analysis.')
         setFiles([])
         return
       }
 
       setAnalysisPreview([])
-      const scanFromSelection = selectedExamination?.startsWith('scan:') ? selectedExamination.slice('scan:'.length) : undefined
-      const scanId = scanFromSelection || searchParams.get('scanId') || undefined
+      const scanId = searchParams.get('scanId') || undefined
       const result = await fetalGrowthService.uploadDocuments(pregnancyId, files, scanId)
+      const previews = (result.data || []).flatMap((item) => item.previews || [])
+      if (previews.length) showPreview(previews)
       const errors = result.data?.filter((item) => item.error)
       setStatus(errors?.length
         ? `${errors.length} document(s) need attention: ${errors.map((item) => item.error).join('; ')}`
         : 'Documents processed. Review the extracted evidence and confirm measurements before analysis.')
       setFiles([])
-      await refresh(pregnancyId, selectedExamination)
+      setSelectedExamination('')
+      setReload((value) => value + 1)
     } catch (error) {
       setStatus(error?.response?.data?.detail || 'Document upload failed.')
     } finally {
@@ -157,21 +197,23 @@ function PatientFetalGrowthAnalysis({ patientId }) {
     }
   }
 
-  const updateReview = async (row, reviewStatus) => {
+  const updateReview = async (row, correction) => {
+    setSaving(true)
     try {
       await fetalGrowthService.updateMeasurement(row.id, {
-        numerical_value: row.numerical_value,
-        unit: row.unit,
-        reported_percentile: row.reported_percentile,
-        review_status: reviewStatus,
+        ...correction,
+        expected_revision: row.review_revision,
       })
-      await refresh(pregnancyId, selectedExamination)
-    } catch (error) {
-      setStatus(error?.response?.data?.detail || 'Could not update review status.')
+      setStatus('Measurement review saved.')
+      if (correction.examination_date !== undefined) setSelectedExamination('')
+      setReload((value) => value + 1)
+    } finally {
+      setSaving(false)
     }
   }
 
-  const examinations = analysisData?.examinations || []
+  const examinations = recordResult?.pregnancyId === pregnancyId ? recordResult.analysis?.examinations || [] : []
+  const savedExamination = selectedExamination || analysisData?.analysis?.selected_examination || ''
   const previewDocument = analysisPreview[previewIndex]
   const preview = useMemo(
     () => buildFetalReportPreview(previewDocument, previewExam),
@@ -180,7 +222,7 @@ function PatientFetalGrowthAnalysis({ patientId }) {
   const activeData = previewDocument ? preview?.data : analysisData
   const activeMeasurements = previewDocument ? preview?.measurements || [] : measurements
   const activeDocuments = previewDocument ? preview?.data.documents || [] : documents
-  const activeExamination = previewDocument ? preview?.selectedExamination : selectedExamination
+  const activeExamination = previewDocument ? preview?.selectedExamination : savedExamination
   const missingNames = activeData?.missing_measurements || []
 
   return (
@@ -192,7 +234,7 @@ function PatientFetalGrowthAnalysis({ patientId }) {
               <p className="text-xs font-semibold uppercase tracking-[0.16em] text-teal-700">Fetal growth and development</p>
               <h1 className="mt-1 text-xl font-semibold text-slate-950">Patient #{patientId}</h1>
             </div>
-            {loading && <span className="text-xs text-slate-500">Loading records…</span>}
+            {(busy || recordsLoading) && <span className="text-xs text-slate-500">Loading records…</span>}
           </div>
 
           {!previewDocument && <details
@@ -206,14 +248,14 @@ function PatientFetalGrowthAnalysis({ patientId }) {
             <div className="grid gap-3 pt-3 md:grid-cols-3">
               <label className="field-label">
                 <span>Fetus</span>
-                <select className="field-control" value={fetusId} onChange={(event) => handleFetusChange(event.target.value)} disabled={!availableFetuses.length}>
+                <select className="field-control" value={fetusId} onChange={(event) => handleFetusChange(event.target.value)} disabled={busy || listLoading || !availableFetuses.length}>
                   <option value="">{availableFetuses.length ? 'Select a fetus' : 'No fetus available'}</option>
                   {availableFetuses.map((id) => <option key={id} value={id}>Fetus {id}</option>)}
                 </select>
               </label>
               <label className="field-label">
                 <span>Pregnancy</span>
-                <select className="field-control" value={pregnancyId} onChange={(event) => handlePregnancyChange(event.target.value)} disabled={!fetusPregnancies.length}>
+                <select className="field-control" value={pregnancyId} onChange={(event) => handlePregnancyChange(event.target.value)} disabled={busy || listLoading || !fetusPregnancies.length}>
                   <option value="">Select a pregnancy</option>
                   {fetusPregnancies.map((pregnancy) => (
                     <option key={pregnancy.id} value={pregnancy.id}>{pregnancy.label || `Pregnancy #${pregnancy.id}`} {pregnancy.confirmed ? '· confirmed' : '· needs confirmation'}</option>
@@ -222,12 +264,35 @@ function PatientFetalGrowthAnalysis({ patientId }) {
               </label>
               <label className="field-label">
                 <span>Examination</span>
-                <select className="field-control" value={selectedExamination} onChange={(event) => setSelectedExamination(event.target.value)} disabled={!examinations.length}>
+                <select className="field-control" value={savedExamination} onChange={(event) => {
+                  setSelectedExamination(event.target.value)
+                  setReload((value) => value + 1)
+                }} disabled={busy || !examinations.length}>
                   {!examinations.length && <option value="">No examination available</option>}
                   {examinations.map((examination) => <option key={examination.id} value={examination.id}>{examinationLabel(examination)}</option>)}
                 </select>
               </label>
             </div>
+            <details className="mt-4">
+              <summary className="cursor-pointer font-medium text-teal-700">Create pregnancy record</summary>
+              <form onSubmit={createPregnancy} className="mt-3 space-y-3">
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <label className="field-label">
+                    <span>Fetus identifier</span>
+                    <input className="field-control" name="fetus_id" placeholder="e.g. 1 or A" maxLength={32} required />
+                  </label>
+                  <label className="field-label">
+                    <span>Pregnancy label (optional)</span>
+                    <input className="field-control" name="label" maxLength={120} />
+                  </label>
+                </div>
+                <label className="flex items-center gap-2">
+                  <input type="checkbox" name="confirmed" required />
+                  I confirm the pregnancy and fetus belong to this patient.
+                </label>
+                <button type="submit" className="primary-button" disabled={busy || listLoading}>Create pregnancy</button>
+              </form>
+            </details>
           </details>}
 
           <div className="flex flex-col gap-3 p-4 md:flex-row md:items-end">
@@ -237,20 +302,26 @@ function PatientFetalGrowthAnalysis({ patientId }) {
                 type="file"
                 accept=".pdf,application/pdf"
                 multiple
-                disabled={loading}
+                disabled={busy}
                 className="field-control py-1.5"
                 onChange={(event) => {
                   setFiles(Array.from(event.target.files || []))
                 }}
               />
             </label>
-            <button type="button" className="primary-button" onClick={upload} disabled={loading}>
+            <button type="button" className="primary-button" onClick={upload} disabled={busy}>
               <FileUp className="h-4 w-4" /> {loading ? 'Processing…' : 'Analyse Documents'}
             </button>
           </div>
+          {canSaveReport && (
+            <label className="flex items-center gap-2 px-4 pb-4 text-sm text-slate-700">
+              <input type="checkbox" checked={previewOnly} disabled={busy} onChange={(event) => setPreviewOnly(event.target.checked)} />
+              Preview PDFs without saving
+            </label>
+          )}
         </section>
 
-        {status && <div role="status" className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">{status}</div>}
+        {(status || currentError) && <div role="status" className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">{status || currentError}</div>}
 
         {previewDocument && (
           <section className="flex flex-wrap items-end gap-3 rounded-xl border border-teal-200 bg-white p-4">
@@ -279,7 +350,7 @@ function PatientFetalGrowthAnalysis({ patientId }) {
                 </select>
               </label>
             )}
-            {analysisData && <button type="button" className="secondary-button" onClick={() => setAnalysisPreview([])}>Back to saved records</button>}
+            <button type="button" className="secondary-button" onClick={() => setAnalysisPreview([])}>Back to saved records</button>
           </section>
         )}
 
@@ -305,7 +376,7 @@ function PatientFetalGrowthAnalysis({ patientId }) {
             <p className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-amber-900">{previewDocument.error}</p>
           ) : !activeData ? (
             <p className="rounded-xl border border-slate-200 bg-white p-4 text-slate-600">
-              {loading ? 'Loading report data…' : 'Choose a PDF and click Analyse Documents to view the results.'}
+              {loading || recordsLoading ? 'Loading report data…' : 'Choose a PDF and click Analyse Documents to view the results.'}
             </p>
           ) : (
             <>
@@ -361,16 +432,7 @@ function PatientFetalGrowthAnalysis({ patientId }) {
                         <td className="max-w-64 whitespace-normal">{row.source_filename || `Document #${row.document_id}`} · page {row.source_page ?? 'unknown'}<details className="mt-1"><summary className="cursor-pointer text-xs text-teal-700">Evidence</summary><p className="mt-1 whitespace-pre-wrap text-xs text-slate-600">{row.source_evidence || 'No source text retained'}</p></details></td>
                         <td>{row.review_status}</td>
                         {!preview && <td>
-                          <select
-                            className="field-control h-8 min-w-28"
-                            value={row.review_status}
-                            onChange={(event) => updateReview(row, event.target.value)}
-                            aria-label={`Review ${row.measurement_name} from ${row.source_filename || 'source document'}`}
-                          >
-                            <option value="pending">Pending</option>
-                            <option value="confirmed">Confirmed</option>
-                            <option value="rejected">Rejected</option>
-                          </select>
+                          <FetalMeasurementReview row={row} busy={busy} onSave={updateReview} />
                         </td>}
                       </tr>
                     ))}</tbody>

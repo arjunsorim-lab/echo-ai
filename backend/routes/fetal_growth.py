@@ -1,8 +1,10 @@
 import hashlib
+import json
 import math
 import os
 import tempfile
 import uuid
+from datetime import date
 from pathlib import Path
 from typing import Optional
 
@@ -52,6 +54,11 @@ class MeasurementPatch(BaseModel):
     unit: Optional[str] = None
     reported_percentile: Optional[float] = None
     review_status: str = Field(pattern="^(pending|confirmed|rejected)$")
+    reason: Optional[str] = Field(default=None, max_length=500)
+    expected_revision: Optional[int] = Field(default=None, ge=0)
+    examination_date: Optional[date] = None
+    gestational_weeks: Optional[int] = Field(default=None, ge=10, le=40)
+    gestational_days: Optional[int] = Field(default=None, ge=0, le=6)
 
 
 def _resolve_patient(patient_id: int):
@@ -147,22 +154,30 @@ def _validate_measurement_update(row, payload: MeasurementPatch) -> None:
         if payload.numerical_value is None or not math.isfinite(payload.numerical_value) or payload.numerical_value <= 0:
             raise HTTPException(status_code=422, detail="Corrected values must be finite and greater than zero")
     if "reported_percentile" in fields:
-        if payload.reported_percentile is None or not math.isfinite(payload.reported_percentile) or not 0 <= payload.reported_percentile <= 100:
+        if payload.reported_percentile is not None and (not math.isfinite(payload.reported_percentile) or not 0 <= payload.reported_percentile <= 100):
             raise HTTPException(status_code=422, detail="Reported percentile must be between 0 and 100")
     corrected_unit = payload.unit if "unit" in fields else row["unit"]
     if "unit" in fields:
         if payload.unit is None or payload.unit not in ALLOWED_UNITS:
             raise HTTPException(status_code=422, detail="Unsupported measurement unit")
     expected_units = CANONICAL_UNITS.get(row["measurement_name"])
-    if expected_units and corrected_unit not in expected_units:
+    if expected_units and corrected_unit not in expected_units and ("unit" in fields or payload.review_status == "confirmed"):
         raise HTTPException(status_code=422, detail=f"{row['measurement_name']} must use {', '.join(sorted(expected_units))}")
-    if payload.review_status == "confirmed" and row["numerical_value"] is None and payload.numerical_value is None:
-        raise HTTPException(status_code=422, detail="A measurement value is required before confirmation")
+    corrected_value = payload.numerical_value if "numerical_value" in fields else row["numerical_value"]
+    if payload.review_status == "confirmed" and (corrected_value is None or not math.isfinite(corrected_value) or corrected_value <= 0):
+        raise HTTPException(status_code=422, detail="A positive measurement value is required before confirmation")
+    weeks = payload.gestational_weeks if "gestational_weeks" in fields else row.get("gestational_weeks")
+    days = payload.gestational_days if "gestational_days" in fields else row.get("gestational_days")
+    if {"gestational_weeks", "gestational_days"} & fields and weeks is None and days is not None:
+        raise HTTPException(status_code=422, detail="Enter gestational weeks before entering days")
 
 
 @router.post("/pregnancies")
 def create_pregnancy(payload: PregnancyCreate):
     _resolve_patient(payload.patient_id)
+    fetus_id = payload.fetus_id.strip()
+    if not fetus_id:
+        raise HTTPException(status_code=422, detail="Enter a fetus identifier")
     if not payload.confirmed:
         raise HTTPException(
             status_code=400,
@@ -174,7 +189,7 @@ def create_pregnancy(payload: PregnancyCreate):
             INSERT INTO fetal_pregnancies (patient_id, fetus_id, label, confirmed)
             VALUES (?, ?, ?, 1)
             """,
-            (payload.patient_id, payload.fetus_id, payload.label),
+            (payload.patient_id, fetus_id, (payload.label or "").strip() or None),
         )
         conn.commit()
         pregnancy_id = cursor.lastrowid
@@ -225,6 +240,8 @@ async def analyze_documents(files: list[UploadFile] = File(...)):
                     "error": "Research articles cannot be analysed as individual patient reports",
                     "manual_review_required": True,
                 })
+            elif parsed.get("cases"):
+                results.extend(_case_previews(filename, parsed["cases"]))
             elif parsed.get("identity_ambiguous"):
                 results.append({
                     "filename": filename,
@@ -247,6 +264,17 @@ async def analyze_documents(files: list[UploadFile] = File(...)):
             })
 
     return {"success": True, "data": results}
+
+
+def _case_previews(filename, cases):
+    previews = []
+    for index, case in enumerate(cases, start=1):
+        label = f"{filename} · Case {index}"
+        if case["manual_review_required"]:
+            previews.append({"filename": label, "error": "This case requires manual review"})
+        else:
+            previews.append({"filename": label, **case})
+    return previews
 
 
 @router.post("/pregnancies/{pregnancy_id}/upload")
@@ -299,6 +327,14 @@ async def upload_documents(
             parsed = parse_pdf(private_path)
             if parsed.get("research_document"):
                 raise ValueError("Research articles are not accepted as individual patient reports")
+            if parsed.get("cases"):
+                private_path.unlink(missing_ok=True)
+                results.append({
+                    "filename": upload.filename,
+                    "error": "The PDF contains separate cases. Results are available for review. Upload a single case to save it.",
+                    "previews": _case_previews(upload.filename, parsed["cases"]),
+                })
+                continue
             if parsed.get("identity_ambiguous"):
                 raise ValueError("The document contains measurements that cannot be assigned safely to one examination")
             if parsed["manual_review_required"]:
@@ -342,8 +378,9 @@ async def upload_documents(
                     (patient_id, pregnancy_id, fetus_id, scan_id, document_id,
                      examination_date, gestational_weeks, gestational_days, gestational_decimal,
                      measurement_name, numerical_value, unit, reported_percentile,
-                     original_value, original_unit, source_page, source_evidence, extraction_method, review_status)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     original_value, original_unit, source_page, source_evidence, extraction_method, review_status,
+                     gestational_age_basis, gestational_ages)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         pregnancy["patient_id"],
@@ -365,6 +402,8 @@ async def upload_documents(
                         measurement["source_evidence"],
                         measurement["extraction_method"],
                         measurement["review_status"],
+                        measurement.get("gestational_age_basis"),
+                        json.dumps(measurement.get("gestational_ages", {})),
                     ),
                 )
 
@@ -420,9 +459,25 @@ def get_measurements(pregnancy_id: int):
             """,
             (pregnancy_id, pregnancy["patient_id"], pregnancy["fetus_id"]),
         ).fetchall()
-    measurements = [dict(row) for row in rows]
+        reviews = conn.execute(
+            """
+            SELECT r.* FROM fetal_growth_measurement_reviews AS r
+            JOIN fetal_growth_measurements AS m ON m.id = r.measurement_id
+            WHERE m.pregnancy_id = ? AND m.patient_id = ? AND m.fetus_id = ?
+            ORDER BY r.revision DESC
+            """,
+            (pregnancy_id, pregnancy["patient_id"], pregnancy["fetus_id"]),
+        ).fetchall()
+    history = {}
+    for review in reviews:
+        item = dict(review)
+        item["previous_values"] = json.loads(item["previous_values"])
+        item["updated_values"] = json.loads(item["updated_values"])
+        history.setdefault(item["measurement_id"], []).append(item)
+    measurements = [_measurement_data(row) for row in rows]
     for measurement in measurements:
         measurement["examination_key"] = examination_key(measurement)
+        measurement["review_history"] = history.get(measurement["id"], [])
     if measurements and all(row.get("examination_date") for row in measurements):
         measurements.sort(key=lambda row: (row.get("examination_date"), row.get("gestational_decimal") or 999, row.get("id") or 0))
     else:
@@ -434,9 +489,16 @@ def get_measurements(pregnancy_id: int):
     return {"success": True, "data": measurements}
 
 
+def _measurement_data(row):
+    measurement = dict(row)
+    measurement["gestational_ages"] = json.loads(measurement.get("gestational_ages") or "{}")
+    return measurement
+
+
 @router.patch("/measurements/{measurement_id}")
 def patch_measurement(measurement_id: int, payload: MeasurementPatch):
     with get_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
             "SELECT * FROM fetal_growth_measurements WHERE id = ?",
             (measurement_id,),
@@ -446,28 +508,55 @@ def patch_measurement(measurement_id: int, payload: MeasurementPatch):
         pregnancy = _get_pregnancy(row["pregnancy_id"])
         _validate_measurement_association(row, pregnancy)
         _validate_measurement_update(dict(row), payload)
+        if payload.expected_revision is not None and payload.expected_revision != row["review_revision"]:
+            raise HTTPException(status_code=409, detail="This measurement was updated. Reload it before reviewing.")
+        fields = ("numerical_value", "unit", "reported_percentile", "examination_date",
+                  "gestational_weeks", "gestational_days")
+        previous = {key: row[key] for key in (*fields, "review_status")}
+        revised = {**previous, **payload.model_dump(mode="json", include=set(fields), exclude_unset=True),
+                   "review_status": payload.review_status}
+        reason = (payload.reason or "").strip()
+        if any(revised[key] != previous[key] for key in fields) and not reason:
+            raise HTTPException(status_code=422, detail="Enter a reason for the correction")
+        if previous == revised:
+            return {"success": True, "data": _measurement_data(row)}
+        revision = row["review_revision"] + 1
+        weeks, days = revised["gestational_weeks"], revised["gestational_days"]
+        decimal = row["gestational_decimal"]
+        if weeks != previous["gestational_weeks"] or days != previous["gestational_days"]:
+            decimal = weeks + days / 7 if weeks is not None and days is not None else None
         conn.execute(
             """
             UPDATE fetal_growth_measurements
-            SET numerical_value = COALESCE(?, numerical_value),
-                unit = COALESCE(?, unit),
-                reported_percentile = COALESCE(?, reported_percentile),
-                review_status = ?
+            SET numerical_value = ?, unit = ?, reported_percentile = ?,
+                examination_date = ?, gestational_weeks = ?, gestational_days = ?, gestational_decimal = ?,
+                review_status = ?, review_revision = ?
             WHERE id = ?
             """,
             (
-                payload.numerical_value,
-                payload.unit,
-                payload.reported_percentile,
+                revised["numerical_value"],
+                revised["unit"],
+                revised["reported_percentile"],
+                revised["examination_date"],
+                weeks,
+                days,
+                decimal,
                 payload.review_status,
+                revision,
                 measurement_id,
             ),
+        )
+        conn.execute(
+            """INSERT INTO fetal_growth_measurement_reviews
+               (measurement_id, revision, previous_values, updated_values, reason)
+               VALUES (?, ?, ?, ?, ?)""",
+            (measurement_id, revision, json.dumps(previous), json.dumps(revised), reason or None),
         )
         conn.commit()
         updated = conn.execute(
             "SELECT * FROM fetal_growth_measurements WHERE id = ?", (measurement_id,)
         ).fetchone()
-    return {"success": True, "data": dict(updated)}
+    return {"success": True, "data": _measurement_data(updated)}
 
 
 @router.get("/pregnancies/{pregnancy_id}/analysis")
@@ -477,7 +566,7 @@ def get_analysis(pregnancy_id: int, examination_id: Optional[str] = Query(None))
         raise HTTPException(status_code=400, detail="Pregnancy association is not clinician-confirmed")
     with get_db() as conn:
         measurements = [
-            dict(row) for row in conn.execute(
+            _measurement_data(row) for row in conn.execute(
                 """
                 SELECT m.*, d.filename AS source_filename
                 FROM fetal_growth_measurements AS m
@@ -528,6 +617,7 @@ def get_analysis(pregnancy_id: int, examination_id: Optional[str] = Query(None))
         item = examination_map.setdefault(key, {
             "id": key,
             "examination_date": row.get("examination_date"),
+            "scan_id": row.get("scan_id"),
             "gestational_weeks": row.get("gestational_weeks"),
             "gestational_days": row.get("gestational_days"),
             "document_ids": set(),
@@ -556,7 +646,9 @@ def get_analysis(pregnancy_id: int, examination_id: Optional[str] = Query(None))
         item.get("id") or "",
     ))
 
-    analysis = calculate_changes(measurements, examination_id)
+    if examination_id is not None and examination_id not in examination_map:
+        raise HTTPException(status_code=404, detail="Examination not found for this record")
+    analysis = calculate_changes(measurements, examination_id or (examinations[-1]["id"] if examinations else None))
     return {
         "success": True,
         "data": {

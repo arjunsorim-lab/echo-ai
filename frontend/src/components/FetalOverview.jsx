@@ -1,3 +1,5 @@
+import { growthTimingMessage } from './fetalGrowthTiming'
+
 function formatNumber(value, maximumFractionDigits = 1) {
   if (value == null || !Number.isFinite(Number(value))) return null
   return Number(value).toLocaleString(undefined, { maximumFractionDigits })
@@ -25,6 +27,7 @@ export default function FetalOverview({ data, measurements = [], selectedExamina
   const gestations = selectedMeasurements.filter((row) => row.review_status !== 'rejected' && row.gestational_weeks != null)
   const gestationValues = new Set(gestations.map((row) => `${row.gestational_weeks}|${row.gestational_days ?? ''}`))
   const gestationRow = gestationValues.size === 1 ? gestations[0] : null
+  const dating = selectedMeasurements.find((row) => Object.keys(row.gestational_ages || {}).length)?.gestational_ages
   const unresolved = selectedMeasurements.filter((row) => row.review_status === 'pending')
   const missingGestation = selectedMeasurements.filter((row) => row.review_status !== 'rejected' && row.numerical_value != null && row.gestational_decimal == null)
   const invalidUnits = selectedMeasurements.filter((row) => row.review_status !== 'rejected' && REQUIRED_UNITS[row.measurement_name] && row.unit !== REQUIRED_UNITS[row.measurement_name])
@@ -98,6 +101,15 @@ export default function FetalOverview({ data, measurements = [], selectedExamina
                 <span>{sourceLabel(row)}</span>
               </div>
             )}
+            {title === 'Gestational age' && dating && (
+              <div className="mt-2 space-y-1 text-xs text-slate-600">
+                {Object.entries(dating).map(([basis, item]) => (
+                  <p key={basis} title={item.source_evidence}>
+                    {{ by_dates: 'By dates', ultrasound: 'By ultrasound', assigned: 'Assigned dating', reported: 'Reported' }[basis]} · {item.conflicting ? 'Conflicting entries' : `${item.weeks}${item.days != null ? `+${item.days}` : ''} weeks`} · page {item.source_page}
+                  </p>
+                ))}
+              </div>
+            )}
           </section>
         ))}
       </div>
@@ -131,6 +143,9 @@ export default function FetalOverview({ data, measurements = [], selectedExamina
           ) : <p className="mt-3 text-sm text-slate-500">No previous confirmed, comparable measurements are available.</p>}
           {comparison.EFW?.growth_velocity_g_per_week != null && (
             <p className="mt-3 text-sm text-slate-700">Observed EFW change rate: {formatNumber(comparison.EFW.growth_velocity_g_per_week)} g/week, calculated from confirmed measurements with documented dates and gestational ages.</p>
+          )}
+          {comparison.EFW?.timing_issue && (
+            <p className="mt-3 text-sm text-amber-800">{growthTimingMessage(comparison.EFW.timing_issue)}</p>
           )}
         </section>
 

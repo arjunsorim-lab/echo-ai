@@ -33,12 +33,14 @@ def _identity(row: Dict) -> tuple:
 
 def examination_key(row: Dict) -> Optional[str]:
     """Return a stable key for one documented examination, without guessing across files."""
-    if row.get("scan_id") is not None:
-        return f"scan:{row['scan_id']}"
+    scan_id = row.get("scan_id")
     if row.get("examination_date"):
-        return f"date:{row['examination_date']}"
+        dated_key = f"date:{row['examination_date']}"
+        return f"scan:{scan_id}:{dated_key}" if scan_id is not None else dated_key
     if row.get("document_id") is not None:
         return f"document:{row['document_id']}"
+    if scan_id is not None:
+        return f"scan:{scan_id}"
     if row.get("gestational_decimal") is not None:
         return f"ga:{float(row['gestational_decimal']):.5f}"
     return None
@@ -164,8 +166,29 @@ def _valid_date(value: Optional[str]) -> bool:
     try:
         date.fromisoformat(str(value))
         return True
-    except ValueError:
+    except (ValueError, TypeError):
         return False
+
+
+def _weight_rate(previous: Dict, current: Dict) -> tuple[Optional[float], Optional[Dict]]:
+    dates = [row.get("examination_date") for row in (previous, current)]
+    ages = [row.get("gestational_decimal") for row in (previous, current)]
+    if not all(_valid_date(value) for value in dates) or any(age is None for age in ages):
+        return None, None
+    if not all(isfinite(float(age)) for age in ages) or previous.get("unit") != "g" or current.get("unit") != "g":
+        return None, None
+    date_days = (date.fromisoformat(dates[1]) - date.fromisoformat(dates[0])).days
+    gestational_days = round((float(ages[1]) - float(ages[0])) * 7, 2)
+    if abs(date_days - gestational_days) > 0.05:
+        return None, {"code": "interval_mismatch", "date_interval_days": date_days,
+                      "gestational_interval_days": gestational_days}
+    bases = {row.get("gestational_age_basis") for row in (previous, current)} - {None, "reported"}
+    if len(bases) > 1:
+        return None, {"code": "dating_basis_mismatch"}
+    if date_days <= 0:
+        return None, None
+    weight_change = float(current["numerical_value"]) - float(previous["numerical_value"])
+    return round(weight_change * 7 / date_days, 2), None
 
 
 def calculate_changes(
@@ -197,18 +220,11 @@ def calculate_changes(
 
     efw = by_name.get("EFW", [])
     growth_velocity = None
+    timing_issue = None
     weight_percent_change = None
     if len(efw) >= 2:
         first, last = efw[-2], efw[-1]
-        first_ga = first.get("gestational_decimal")
-        last_ga = last.get("gestational_decimal")
-        dates_verified = _valid_date(first.get("examination_date")) and _valid_date(last.get("examination_date"))
-        if (
-            dates_verified and first_ga is not None and last_ga is not None
-            and str(last.get("examination_date")) > str(first.get("examination_date"))
-            and last_ga > first_ga and first.get("unit") == last.get("unit") == "g"
-        ):
-            growth_velocity = round((float(last["numerical_value"]) - float(first["numerical_value"])) / (last_ga - first_ga), 2)
+        growth_velocity, timing_issue = _weight_rate(first, last)
         if float(first["numerical_value"]) > 0:
             weight_percent_change = round(
                 (float(last["numerical_value"]) - float(first["numerical_value"])) / float(first["numerical_value"]) * 100,
@@ -280,19 +296,11 @@ def calculate_changes(
         if name == "EFW" and previous.get("reported_percentile") is not None and current.get("reported_percentile") is not None:
             comparison[name]["percentile_change"] = round(float(current["reported_percentile"]) - float(previous["reported_percentile"]), 2)
         if name == "EFW":
-            comparison[name]["growth_velocity_g_per_week"] = None
-            if (
-                _valid_date(previous.get("examination_date"))
-                and _valid_date(current.get("examination_date"))
-                and str(current.get("examination_date")) > str(previous.get("examination_date"))
-                and previous.get("gestational_decimal") is not None
-                and current.get("gestational_decimal") is not None
-                and current["gestational_decimal"] > previous["gestational_decimal"]
-                and previous.get("unit") == current.get("unit") == "g"
-            ):
-                comparison[name]["growth_velocity_g_per_week"] = round(
-                    delta / (current["gestational_decimal"] - previous["gestational_decimal"]), 2,
-                )
+            rate, issue = _weight_rate(previous, current)
+            comparison[name].update(growth_velocity_g_per_week=rate, timing_issue=issue)
+    if selected_examination is not None:
+        growth_velocity = comparison.get("EFW", {}).get("growth_velocity_g_per_week")
+        timing_issue = comparison.get("EFW", {}).get("timing_issue")
     return {
         "selected_examination": selected_key,
         "previous_examination": previous_key,
@@ -301,6 +309,7 @@ def calculate_changes(
             None,
         ) if selected_key is not None else latest_gestational_age,
         "growth_velocity_g_per_week": growth_velocity,
+        "timing_issue": timing_issue,
         "weight_percent_change": weight_percent_change,
         "reported_percentile_change": percentile_change,
         "heart_rate_min_bpm": min((float(row["numerical_value"]) for row in by_name.get("FHR", [])), default=None),
