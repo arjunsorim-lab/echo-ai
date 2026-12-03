@@ -15,7 +15,9 @@ frontend/build/
 # Database
 *.sqlite
 *.db
-!backend/echo.db
+*.db-*
+backend/private/
+backend/uploads/
 backend/migrations/versions/
 
 # IDE

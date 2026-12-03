@@ -547,6 +547,8 @@ def init_db():
             measurement_name TEXT NOT NULL,
             numerical_value REAL,
             unit TEXT,
+            original_value REAL,
+            original_unit TEXT,
             reported_percentile REAL,
             source_page INTEGER,
             source_evidence TEXT,
@@ -565,6 +567,7 @@ def init_db():
             document_id INTEGER NOT NULL,
             finding_type TEXT NOT NULL,
             finding_text TEXT NOT NULL,
+            examination_date TEXT,
             source_page INTEGER,
             source_evidence TEXT,
             extraction_method TEXT,
@@ -572,6 +575,22 @@ def init_db():
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     ''')
+
+    # Additive compatibility migrations for fetal analysis evidence fields.
+    measurement_columns = {
+        row[1] for row in c.execute('PRAGMA table_info(fetal_growth_measurements)').fetchall()
+    }
+    for column, definition in {
+        'original_value': 'REAL',
+        'original_unit': 'TEXT',
+    }.items():
+        if column not in measurement_columns:
+            c.execute(f'ALTER TABLE fetal_growth_measurements ADD COLUMN {column} {definition}')
+    finding_columns = {
+        row[1] for row in c.execute('PRAGMA table_info(fetal_growth_findings)').fetchall()
+    }
+    if 'examination_date' not in finding_columns:
+        c.execute('ALTER TABLE fetal_growth_findings ADD COLUMN examination_date TEXT')
     
     conn.commit()
     conn.close()
@@ -1576,4 +1595,4 @@ def serve_frontend(full_path: str):
 
 if __name__ == '__main__':
     import uvicorn
-    uvicorn.run(app, host='0.0.0.0', port=int(os.environ.get('PORT', '8002')))
+    uvicorn.run(app, host='0.0.0.0', port=int(os.environ.get('PORT', '8000')))
